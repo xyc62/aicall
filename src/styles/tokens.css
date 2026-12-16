@@ -1,0 +1,195 @@
+/* 智能语音服务平台 · 全局语义设计令牌与双端响应式样式（Element Plus + Vue Flow 融合规范） */
+:root {
+  --app-bg: #f4f6f9;
+  --app-surface: #ffffff;
+  --app-surface-subtle: #f8fafc;
+  --app-surface-hover: #f1f5f9;
+  --app-border: #e2e8f0;
+  --app-border-strong: #cbd5e1;
+  --app-text: #0f172a;
+  --app-text-secondary: #475569;
+  --app-text-muted: #64748b;
+  --app-primary: #2563eb;
+  --app-primary-soft: rgba(37, 99, 235, 0.1);
+  --app-primary-border: rgba(37, 99, 235, 0.3);
+  --app-success: #16a34a;
+  --app-success-soft: rgba(22, 163, 74, 0.12);
+  --app-warning: #d97706;
+  --app-warning-soft: rgba(217, 119, 6, 0.12);
+  --app-danger: #dc2626;
+  --app-danger-soft: rgba(220, 38, 38, 0.1);
+  --app-canvas-bg: #f8fafc;
+  --app-canvas-dot: #cbd5e1;
+  --app-wx-ai-bg: #dcfce7;
+  --app-wx-ai-text: #052e16;
+  --app-wx-ai-border: #86efac;
+  --app-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --app-shadow-md: 0 6px 20px rgba(15, 23, 42, 0.08);
+  --topbar-h: 56px;
+  --sidebar-w: 224px;
+  --sidebar-collapsed-w: 64px;
+  --mobile-bar-h: 60px;
+
+  /* 对齐 Element Plus 主色 */
+  --el-color-primary: #2563eb;
+  --el-color-primary-light-3: #60a5fa;
+  --el-color-primary-light-5: #93c5fd;
+  --el-color-primary-light-7: #bfdbfe;
+  --el-color-primary-light-8: #dbeafe;
+  --el-color-primary-light-9: #eff6ff;
+  --el-color-primary-dark-2: #1d4ed8;
+}
+
+html.dark {
+  --app-bg: #0b1120;
+  --app-surface: #111827;
+  --app-surface-subtle: #162032;
+  --app-surface-hover: #1e293b;
+  --app-border: #243247;
+  --app-border-strong: #334155;
+  --app-text: #f1f5f9;
+  --app-text-secondary: #cbd5e1;
+  --app-text-muted: #94a3b8;
+  --app-primary: #3b82f6;
+  --app-primary-soft: rgba(59, 130, 246, 0.16);
+  --app-primary-border: rgba(59, 130, 246, 0.4);
+  --app-success: #22c55e;
+  --app-success-soft: rgba(34, 197, 94, 0.16);
+  --app-warning: #f59e0b;
+  --app-warning-soft: rgba(245, 158, 11, 0.16);
+  --app-danger: #f87171;
+  --app-danger-soft: rgba(248, 113, 113, 0.16);
+  --app-canvas-bg: #0d1526;
+  --app-canvas-dot: #26354d;
+  --app-wx-ai-bg: #14532d;
+  --app-wx-ai-text: #f0fdf4;
+  --app-wx-ai-border: #22c55e;
+  --app-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --app-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--app-bg);
+  color: var(--app-text);
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.app-card {
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
+  box-shadow: var(--app-shadow-sm);
+}
+
+.page-wrap {
+  padding: 18px 20px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 100%;
+}
+
+.page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.page-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.page-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--app-text);
+}
+
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.pulse-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pulseDot 1.6s infinite;
+}
+
+@keyframes pulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(1.25); }
+}
+
+/* Vue Flow 动态虚线流动动画 */
+@keyframes vfEdgeFlow {
+  from { stroke-dashoffset: 26; }
+  to { stroke-dashoffset: 0; }
+}
+
+.vf-edge-active {
+  stroke-dasharray: 8 5 !important;
+  animation: vfEdgeFlow 0.65s linear infinite;
+}
+
+.vf-edge-dim {
+  opacity: 0.32;
+}
+
+/* 覆盖 Vue Flow 默认 Handle 样式，精准融入单行出口按钮底边 */
+.vue-flow__handle {
+  transition: transform 0.15s ease, background-color 0.15s ease;
+}
+
+.vue-flow__edges {
+  z-index: 5 !important;
+}
+
+.vue-flow__nodes {
+  z-index: 6 !important;
+}
+
+.vue-flow__edge-labels {
+  z-index: 20 !important;
+}
+
+/* 移动端响应式断点 */
+@media (max-width: 1024px) {
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 767px) {
+  .page-wrap {
+    padding: 12px 12px 22px;
+    gap: 12px;
+  }
+  .desktop-only {
+    display: none !important;
+  }
+}

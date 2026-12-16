@@ -1,0 +1,10 @@
+node_modules
+dist
+.DS_Store
+*.local
+.env
+backend-java/target/
+backend-java/var/
+voice-runtime/var/
+voice-runtime/.pytest_cache/
+voice-runtime/**/__pycache__/

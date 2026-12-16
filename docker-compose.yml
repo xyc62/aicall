@@ -1,0 +1,80 @@
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-aicall}
+      MYSQL_USER: ${MYSQL_USER:-aicall}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请先运行 scripts/setup-prod-env.ps1 生成 .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请先运行 scripts/setup-prod-env.ps1 生成 .env}
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - aicall_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u\"$MYSQL_USER\" -p\"$MYSQL_PASSWORD\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  voice-runtime:
+    build:
+      context: ./voice-runtime
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      AICALL_ENV: prod
+      CONTROL_PLANE_URL: http://backend-java:8080
+      AICALL_INTERNAL_TOKEN: ${AICALL_INTERNAL_TOKEN:?请先配置 AICALL_INTERNAL_TOKEN}
+      AICALL_MEDIA_TOKEN: ${AICALL_MEDIA_TOKEN:?请先配置 AICALL_MEDIA_TOKEN}
+      TZ: Asia/Shanghai
+    volumes:
+      - aicall_voice_var:/app/var
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  backend-java:
+    build:
+      context: ./backend-java
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      voice-runtime:
+        condition: service_started
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${MYSQL_DATABASE:-aicall}
+      DB_USER: ${MYSQL_USER:-aicall}
+      DB_PASSWORD: ${MYSQL_PASSWORD}
+      VOICE_RUNTIME_URL: http://voice-runtime:8090
+      AICALL_CORS_ORIGINS: ${AICALL_CORS_ORIGINS:-http://localhost:8088}
+      AICALL_COOKIE_SECURE: ${AICALL_COOKIE_SECURE:-false}
+      AICALL_SESSION_SECRET: ${AICALL_SESSION_SECRET:?请先配置 AICALL_SESSION_SECRET}
+      AICALL_MASTER_KEY: ${AICALL_MASTER_KEY:?请先配置 AICALL_MASTER_KEY}
+      AICALL_INTERNAL_TOKEN: ${AICALL_INTERNAL_TOKEN:?请先配置 AICALL_INTERNAL_TOKEN}
+      AICALL_INIT_ADMIN_PASSWORD: ${AICALL_INIT_ADMIN_PASSWORD:?请先配置初始管理员密码}
+      TZ: Asia/Shanghai
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.web
+    restart: unless-stopped
+    depends_on:
+      - backend-java
+      - voice-runtime
+    ports:
+      - "${WEB_PORT:-8088}:80"
+
+volumes:
+  aicall_mysql_data:
+  aicall_voice_var:

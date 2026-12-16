@@ -1,0 +1,833 @@
+package com.aicall.module.dial.service;
+
+import com.aicall.bridge.ChituCtiClient;
+import com.aicall.bridge.InfraSyncService;
+import com.aicall.bridge.VoiceRuntimeClient;
+import com.aicall.common.BizException;
+import com.aicall.module.admin.entity.CallBlacklist;
+import com.aicall.module.admin.entity.SipLine;
+import com.aicall.module.admin.entity.SysUser;
+import com.aicall.module.admin.mapper.CallBlacklistMapper;
+import com.aicall.module.admin.mapper.SipLineMapper;
+import com.aicall.module.admin.mapper.SysUserMapper;
+import com.aicall.module.admin.service.AuditLogService;
+import com.aicall.module.bot.entity.BotScript;
+import com.aicall.module.bot.mapper.BotScriptMapper;
+import com.aicall.module.bot.service.BotScriptService;
+import com.aicall.module.dial.entity.DialLead;
+import com.aicall.module.dial.entity.DialTask;
+import com.aicall.module.dial.mapper.DialLeadMapper;
+import com.aicall.module.dial.mapper.DialTaskMapper;
+import com.aicall.module.integration.entity.UserPushConfig;
+import com.aicall.module.integration.mapper.UserPushConfigMapper;
+import com.aicall.security.AuthUser;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+@Service
+public class DialService {
+    private static final Logger log = LoggerFactory.getLogger(DialService.class);
+    private static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+    private static final Pattern PHONE_CLEAN_RE = Pattern.compile("[^0-9+]");
+    private static final int MAX_IMPORT_LINES = 5000;
+    private final ReentrantLock dispatchLock = new ReentrantLock();
+
+    private final DialTaskMapper taskMapper;
+    private final DialLeadMapper leadMapper;
+    private final BotScriptMapper scriptMapper;
+    private final SipLineMapper lineMapper;
+    private final SysUserMapper userMapper;
+    private final CallBlacklistMapper blacklistMapper;
+    private final UserPushConfigMapper pushConfigMapper;
+    private final BotScriptService botScriptService;
+    private final InfraSyncService infraSyncService;
+    private final LiveCallService liveCallService;
+    private final VoiceRuntimeClient runtimeClient;
+    private final ChituCtiClient chituCtiClient;
+    private final AuditLogService auditLogService;
+    private final JdbcTemplate jdbcTemplate;
+    private final ObjectMapper objectMapper;
+
+    public DialService(
+            DialTaskMapper taskMapper,
+            DialLeadMapper leadMapper,
+            BotScriptMapper scriptMapper,
+            SipLineMapper lineMapper,
+            SysUserMapper userMapper,
+            CallBlacklistMapper blacklistMapper,
+            UserPushConfigMapper pushConfigMapper,
+            BotScriptService botScriptService,
+            InfraSyncService infraSyncService,
+            LiveCallService liveCallService,
+            VoiceRuntimeClient runtimeClient,
+            ChituCtiClient chituCtiClient,
+            AuditLogService auditLogService,
+            JdbcTemplate jdbcTemplate,
+            ObjectMapper objectMapper
+    ) {
+        this.taskMapper = taskMapper;
+        this.leadMapper = leadMapper;
+        this.scriptMapper = scriptMapper;
+        this.lineMapper = lineMapper;
+        this.userMapper = userMapper;
+        this.blacklistMapper = blacklistMapper;
+        this.pushConfigMapper = pushConfigMapper;
+        this.botScriptService = botScriptService;
+        this.infraSyncService = infraSyncService;
+        this.liveCallService = liveCallService;
+        this.runtimeClient = runtimeClient;
+        this.chituCtiClient = chituCtiClient;
+        this.auditLogService = auditLogService;
+        this.jdbcTemplate = jdbcTemplate;
+        this.objectMapper = objectMapper;
+    }
+
+    // ==================== Leads (名单数据) ====================
+
+    public Map<String, Object> listLeads(AuthUser user, Long taskId, String status, String q) {
+        List<Long> ownedTaskIds = null;
+        if (!user.isAdmin()) {
+            ownedTaskIds = taskMapper.selectList(new LambdaQueryWrapper<DialTask>()
+                            .eq(DialTask::getTenantId, user.tenantId())
+                            .eq(DialTask::getOwnerUserId, user.id()))
+                    .stream().map(DialTask::getId).toList();
+            if (taskId != null && taskId > 0 && !ownedTaskIds.contains(taskId)) {
+                throw new BizException(403, "无权查看他人任务的名单数据");
+            }
+            if (ownedTaskIds.isEmpty()) {
+                return Map.of("leads", List.of(), "batches", List.of());
+            }
+        }
+
+        LambdaQueryWrapper<DialLead> qw = new LambdaQueryWrapper<DialLead>()
+                .eq(DialLead::getTenantId, user.tenantId())
+                .orderByDesc(DialLead::getId);
+        if (ownedTaskIds != null) {
+            qw.in(DialLead::getTaskId, ownedTaskIds);
+        }
+        if (taskId != null && taskId > 0) qw.eq(DialLead::getTaskId, taskId);
+        if (status != null && !status.isBlank()) qw.eq(DialLead::getStatus, status.trim());
+        if (q != null && !q.isBlank()) {
+            String t = q.trim();
+            qw.and(w -> w.like(DialLead::getPhone, t).or().like(DialLead::getCustomerName, t).or().like(DialLead::getBatchNo, t));
+        }
+        qw.last("LIMIT 200");
+        List<DialLead> rows = leadMapper.selectList(qw);
+        Map<Long, String> taskNames = loadTaskNames(user.tenantId());
+
+        List<Map<String, Object>> leadViews = rows.stream().map(l -> {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", l.getId());
+            m.put("taskId", l.getTaskId());
+            m.put("taskName", l.getTaskId() == null ? "未绑定任务" : taskNames.getOrDefault(l.getTaskId(), "任务#" + l.getTaskId()));
+            m.put("batchNo", l.getBatchNo());
+            m.put("phone", l.getPhone());
+            m.put("customerName", l.getCustomerName());
+            m.put("varsJson", l.getVarsJson());
+            m.put("status", l.getStatus());
+            m.put("retryCount", l.getRetryCount());
+            m.put("lastCallUuid", l.getLastCallUuid());
+            m.put("createdAt", l.getCreatedAt() != null ? l.getCreatedAt().format(FMT) : "");
+            return m;
+        }).toList();
+
+        // Batch summary aggregation strictly scoped by user ownership for non-admin
+        List<Map<String, Object>> batches;
+        if (ownedTaskIds != null) {
+            String placeholders = ownedTaskIds.stream().map(id -> "?").collect(Collectors.joining(","));
+            List<Object> params = new ArrayList<>();
+            params.add(user.tenantId());
+            params.addAll(ownedTaskIds);
+            batches = jdbcTemplate.queryForList(
+                    "SELECT batch_no AS batchNo, task_id AS taskId, COUNT(*) AS total, "
+                            + "SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending, "
+                            + "SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done, "
+                            + "SUM(CASE WHEN status = 'blocked_blacklist' THEN 1 ELSE 0 END) AS blocked, "
+                            + "MAX(created_at) AS createdAt "
+                            + "FROM dial_lead WHERE tenant_id = ? AND task_id IN (" + placeholders + ") "
+                            + "GROUP BY batch_no, task_id ORDER BY MAX(id) DESC LIMIT 30",
+                    params.toArray()
+            );
+        } else {
+            batches = jdbcTemplate.queryForList(
+                    "SELECT batch_no AS batchNo, task_id AS taskId, COUNT(*) AS total, "
+                            + "SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending, "
+                            + "SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done, "
+                            + "SUM(CASE WHEN status = 'blocked_blacklist' THEN 1 ELSE 0 END) AS blocked, "
+                            + "MAX(created_at) AS createdAt "
+                            + "FROM dial_lead WHERE tenant_id = ? GROUP BY batch_no, task_id ORDER BY MAX(id) DESC LIMIT 30",
+                    user.tenantId()
+            );
+        }
+        for (Map<String, Object> b : batches) {
+            Object tid = b.get("taskId");
+            Long tidLong = tid instanceof Number n ? n.longValue() : null;
+            b.put("taskName", tidLong == null ? "未绑定任务" : taskNames.getOrDefault(tidLong, "任务#" + tidLong));
+        }
+
+        return Map.of("leads", leadViews, "batches", batches);
+    }
+
+    @Transactional
+    public Map<String, Object> importLeads(AuthUser user, Long taskId, String batchNo, String rawText) {
+        if (rawText == null || rawText.isBlank()) {
+            throw new BizException(422, "请粘贴或上传至少一条客户号码数据");
+        }
+        if (taskId != null && taskId > 0) {
+            requireTaskWritable(user, taskId);
+        } else if (!user.isAdmin()) {
+            throw new BizException(422, "普通坐席导入名单必须绑定本人名下的外呼任务");
+        }
+        String batch = (batchNo == null || batchNo.isBlank())
+                ? "BATCH-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("MMdd-HHmm"))
+                : batchNo.trim();
+        if (batch.length() > 64) batch = batch.substring(0, 64);
+
+        String[] lines = rawText.split("\\r?\\n");
+        if (lines.length > MAX_IMPORT_LINES) {
+            throw new BizException(422, "单次导入最多支持 " + MAX_IMPORT_LINES + " 行号码");
+        }
+
+        Set<String> activeBlacklist = loadActiveBlacklistSet(user.tenantId());
+        Set<String> existingInTask = new HashSet<>();
+        if (taskId != null && taskId > 0) {
+            leadMapper.selectList(new LambdaQueryWrapper<DialLead>()
+                            .eq(DialLead::getTenantId, user.tenantId())
+                            .eq(DialLead::getTaskId, taskId))
+                    .forEach(l -> existingInTask.add(l.getPhone()));
+        }
+
+        int imported = 0;
+        int duplicateSkipped = 0;
+        int blacklistBlocked = 0;
+        int invalidSkipped = 0;
+        Set<String> seenInBatch = new HashSet<>();
+
+        for (String line : lines) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) continue;
+            String[] cols = trimmed.split("[,，\\t]", -1);
+            String phone = PHONE_CLEAN_RE.matcher(cols[0].trim()).replaceAll("");
+            if (phone.length() < 5 || phone.length() > 20) {
+                invalidSkipped++;
+                continue;
+            }
+            if (!seenInBatch.add(phone) || existingInTask.contains(phone)) {
+                duplicateSkipped++;
+                continue;
+            }
+            String name = cols.length >= 2 && !cols[1].trim().isEmpty() ? cols[1].trim() : ("客户" + phone.substring(Math.max(0, phone.length() - 4)));
+            if (name.length() > 64) name = name.substring(0, 64);
+            String company = cols.length >= 3 ? cols[2].trim() : "";
+
+            boolean blacklisted = activeBlacklist.contains(phone);
+            DialLead lead = new DialLead();
+            lead.setTenantId(user.tenantId());
+            lead.setTaskId(taskId != null && taskId > 0 ? taskId : null);
+            lead.setBatchNo(batch);
+            lead.setPhone(phone);
+            lead.setCustomerName(name);
+            lead.setVarsJson(toJson(Map.of("company", company, "name", name)));
+            lead.setStatus(blacklisted ? "blocked_blacklist" : "pending");
+            lead.setRetryCount(0);
+            lead.setLastCallUuid("");
+            lead.setCreatedAt(LocalDateTime.now());
+            lead.setUpdatedAt(LocalDateTime.now());
+            leadMapper.insert(lead);
+            if (blacklisted) blacklistBlocked++;
+            else imported++;
+        }
+
+        if (taskId != null && taskId > 0) {
+            recalcTaskTotal(taskId);
+        }
+        auditLogService.record(user.username(), "DIAL_LEAD_IMPORT", "dial_lead", batch,
+                "导入名单 " + imported + " 条（去重 " + duplicateSkipped + " / 黑名单拦截 " + blacklistBlocked + "）");
+        return Map.of(
+                "batchNo", batch,
+                "imported", imported,
+                "duplicateSkipped", duplicateSkipped,
+                "blacklistBlocked", blacklistBlocked,
+                "invalidSkipped", invalidSkipped
+        );
+    }
+
+    @Transactional
+    public void deleteLead(AuthUser user, Long leadId) {
+        DialLead l = leadMapper.selectById(leadId);
+        if (l == null || !Objects.equals(l.getTenantId(), user.tenantId())) {
+            throw new BizException(404, "名单记录不存在");
+        }
+        if ("calling".equals(l.getStatus())) {
+            throw new BizException(422, "正在呼叫中的号码不可删除");
+        }
+        if (l.getTaskId() != null) {
+            requireTaskWritable(user, l.getTaskId());
+        } else if (!user.isAdmin()) {
+            throw new BizException(403, "仅管理员可删除未归属任务的公共名单");
+        }
+        leadMapper.deleteById(leadId);
+        if (l.getTaskId() != null) recalcTaskTotal(l.getTaskId());
+    }
+
+    // ==================== Tasks (多任务呼叫) ====================
+
+    public Map<String, Object> listTasksWithOptions(AuthUser user) {
+        LambdaQueryWrapper<DialTask> qw = new LambdaQueryWrapper<DialTask>()
+                .eq(DialTask::getTenantId, user.tenantId())
+                .orderByDesc(DialTask::getId);
+        if (!user.isAdmin()) {
+            qw.eq(DialTask::getOwnerUserId, user.id());
+        }
+        List<DialTask> tasks = taskMapper.selectList(qw);
+        Map<Long, String> scriptNames = new HashMap<>();
+        List<Map<String, Object>> scriptOptions = new ArrayList<>();
+        for (BotScript s : scriptMapper.selectList(new LambdaQueryWrapper<BotScript>()
+                .eq(BotScript::getTenantId, user.tenantId()).orderByDesc(BotScript::getEnabled).orderByAsc(BotScript::getId))) {
+            scriptNames.put(s.getId(), s.getName());
+            scriptOptions.add(Map.of("id", s.getId(), "name", s.getName(), "enabled", s.getEnabled() != null && s.getEnabled() == 1));
+        }
+
+        Map<Long, String> lineNames = new HashMap<>();
+        List<Map<String, Object>> lineOptions = new ArrayList<>();
+        for (SipLine l : lineMapper.selectList(new LambdaQueryWrapper<SipLine>()
+                .eq(SipLine::getTenantId, user.tenantId()).orderByAsc(SipLine::getId))) {
+            lineNames.put(l.getId(), l.getName());
+            lineOptions.add(Map.of(
+                    "id", l.getId(),
+                    "name", l.getName(),
+                    "enabled", l.getEnabled() != null && l.getEnabled() == 1,
+                    "concurrencyLimit", l.getConcurrencyLimit() == null ? 1 : l.getConcurrencyLimit(),
+                    "mediaTransport", l.getMediaTransport()
+            ));
+        }
+
+        List<Map<String, Object>> taskViews = tasks.stream().map(t -> toTaskView(t, scriptNames, lineNames)).toList();
+        return Map.of("tasks", taskViews, "scripts", scriptOptions, "lines", lineOptions);
+    }
+
+    @Transactional
+    public Map<String, Object> createTask(AuthUser user, Map<String, Object> body) {
+        String name = str(body.get("name"), "");
+        if (name.isEmpty() || name.length() > 128) {
+            throw new BizException(422, "任务名称不能为空且不超过 128 字符");
+        }
+        Long scriptId = toLong(body.get("scriptId"));
+        if (scriptId == null) throw new BizException(422, "请选择关联话术");
+        BotScript script = scriptMapper.selectById(scriptId);
+        if (script == null || !Objects.equals(script.getTenantId(), user.tenantId())) {
+            throw new BizException(422, "所选话术不存在");
+        }
+        Long lineId = toLong(body.get("lineId"));
+        SipLine line = null;
+        if (lineId != null) {
+            line = lineMapper.selectById(lineId);
+            if (line == null || !Objects.equals(line.getTenantId(), user.tenantId())) {
+                throw new BizException(422, "所选外呼线路不存在");
+            }
+        }
+        int concurrency = Math.max(1, Math.min(toInt(body.get("concurrency"), 2), 50));
+
+        DialTask t = new DialTask();
+        t.setTenantId(user.tenantId());
+        t.setOwnerUserId(user.id());
+        t.setName(name);
+        t.setScriptId(scriptId);
+        t.setLineId(lineId);
+        t.setStatus("paused");
+        t.setConcurrency(concurrency);
+        t.setScheduleJson(toJson(Map.of("start", "08:30", "end", "21:00")));
+        t.setRetryJson(toJson(Map.of("maxRetry", 1, "intervalMin", 30)));
+        t.setTotalCount(0);
+        t.setDoneCount(0);
+        t.setConnectedCount(0);
+        t.setIntentAbCount(0);
+        t.setCreatedAt(LocalDateTime.now());
+        t.setUpdatedAt(LocalDateTime.now());
+        taskMapper.insert(t);
+
+        String initialLeads = str(body.get("initialLeadsText"), "");
+        Map<String, Object> importSummary = null;
+        if (!initialLeads.isEmpty()) {
+            importSummary = importLeads(user, t.getId(), "TASK-" + t.getId(), initialLeads);
+            t = taskMapper.selectById(t.getId());
+        }
+
+        auditLogService.record(user.username(), "DIAL_TASK_CREATE", "dial_task", String.valueOf(t.getId()), "新建外呼任务 " + name);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("task", toTaskView(t, Map.of(scriptId, script.getName()), line != null ? Map.of(lineId, line.getName()) : Map.of()));
+        if (importSummary != null) out.put("importSummary", importSummary);
+        return out;
+    }
+
+    public Map<String, Object> setTaskStatus(AuthUser user, Long taskId, String status) {
+        DialTask t = requireTaskWritable(user, taskId);
+        if (!"running".equals(status) && !"paused".equals(status)) {
+            throw new BizException(422, "仅支持 running 或 paused 状态");
+        }
+        if ("running".equals(status)) {
+            long pending = leadMapper.selectCount(new LambdaQueryWrapper<DialLead>()
+                    .eq(DialLead::getTaskId, taskId)
+                    .eq(DialLead::getStatus, "pending"));
+            if (pending == 0) {
+                throw new BizException(422, "该任务暂无待呼叫号码，请先导入名单数据");
+            }
+        }
+        LocalDateTime now = LocalDateTime.now();
+        jdbcTemplate.update("UPDATE dial_task SET status = ?, updated_at = ? WHERE id = ?", status, now, taskId);
+        t.setStatus(status);
+        t.setUpdatedAt(now);
+        auditLogService.record(user.username(), "running".equals(status) ? "DIAL_TASK_START" : "DIAL_TASK_PAUSE",
+                "dial_task", String.valueOf(taskId), ("running".equals(status) ? "启动" : "暂停") + "外呼任务 " + t.getName());
+
+        if ("running".equals(status)) {
+            // Dispatched outside DB transaction so runtime callbacks immediately see committed CallRecord rows
+            dispatchTaskWave(t);
+            t = taskMapper.selectById(taskId);
+        }
+        return toTaskView(t, loadScriptNames(user.tenantId()), loadLineNames(user.tenantId()));
+    }
+
+    @Transactional
+    public void deleteTask(AuthUser user, Long taskId) {
+        DialTask t = requireTaskWritable(user, taskId);
+        if ("running".equals(t.getStatus())) {
+            throw new BizException(422, "运行中的任务请先暂停后再删除");
+        }
+        if (liveCallService.countActiveCallsForTask(taskId) > 0) {
+            throw new BizException(422, "当前任务仍有进行中的通话，请等待通话结束后再删除");
+        }
+        leadMapper.delete(new LambdaQueryWrapper<DialLead>().eq(DialLead::getTaskId, taskId));
+        taskMapper.deleteById(taskId);
+        auditLogService.record(user.username(), "DIAL_TASK_DELETE", "dial_task", String.valueOf(taskId), "删除外呼任务 " + t.getName());
+    }
+
+    /**
+     * Quick single outbound call directly from「正在呼叫」.
+     */
+    public Map<String, Object> startQuickCall(AuthUser user, Map<String, Object> body) {
+        String rawPhone = str(body.get("phone"), "13800138666");
+        String phone = PHONE_CLEAN_RE.matcher(rawPhone).replaceAll("");
+        if (phone.length() < 5 || phone.length() > 20) throw new BizException(422, "请输入有效电话号码");
+        if (loadActiveBlacklistSet(user.tenantId()).contains(phone)) {
+            throw new BizException(422, "该号码命中通话黑名单，禁止发起外呼");
+        }
+        Long scriptId = toLong(body.get("scriptId"));
+        BotScript script = scriptId != null
+                ? scriptMapper.selectById(scriptId)
+                : scriptMapper.selectOne(new LambdaQueryWrapper<BotScript>()
+                        .eq(BotScript::getTenantId, user.tenantId())
+                        .orderByDesc(BotScript::getEnabled)
+                        .orderByAsc(BotScript::getId)
+                        .last("LIMIT 1"));
+        if (script == null || !Objects.equals(script.getTenantId(), user.tenantId())) {
+            throw new BizException(422, "请先配置可用话术");
+        }
+
+        String customerName = str(body.get("customerName"), "外呼客户");
+        if (customerName.length() > 64) customerName = customerName.substring(0, 64);
+        String company = str(body.get("companyName"), "即时外呼");
+        if (company.length() > 128) company = company.substring(0, 128);
+        DialLead tempLead = new DialLead();
+        tempLead.setPhone(phone);
+        tempLead.setCustomerName(customerName);
+        tempLead.setVarsJson(toJson(Map.of("company", company, "name", customerName)));
+
+        DialTask tempTask = new DialTask();
+        tempTask.setName("即时外呼");
+        tempTask.setScriptId(script.getId());
+
+        String callUuid = "call-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        LiveCallService.LiveCallState st = liveCallService.registerDialingCall(
+                user.tenantId(), user.id(), tempTask, tempLead, script.getName(), callUuid
+        );
+
+        Map<String, Object> compiledScripts = botScriptService.buildAllCompiledScriptsForRuntime(user.tenantId());
+        Object compiledGraph = compiledScripts.get(String.valueOf(script.getId()));
+        Map<String, Object> runtimeRes = runtimeClient.startLiveCallSafe(Map.of(
+                "callUuid", callUuid,
+                "tenantId", user.tenantId(),
+                "scriptId", script.getId(),
+                "compiledGraph", compiledGraph != null ? compiledGraph : Map.of(),
+                "phone", phone,
+                "customerName", customerName,
+                "autoCustomer", Boolean.TRUE.equals(body.get("autoCustomer")),
+                "variables", Map.of("name", customerName, "company", company)
+        ));
+        if (!Boolean.TRUE.equals(runtimeRes.get("accepted"))) {
+            liveCallService.abortFailedDial(st, "语音执行面未连接");
+            throw new BizException(502, "语音执行面暂未连接，无法发起实时呼叫");
+        }
+        return liveCallService.toCallView(st);
+    }
+
+    // ==================== Background Scheduler ====================
+
+    @Scheduled(fixedDelay = 2000)
+    public void scheduledDispatchTick() {
+        List<DialTask> runningTasks = taskMapper.selectList(new LambdaQueryWrapper<DialTask>()
+                .eq(DialTask::getStatus, "running")
+                .orderByAsc(DialTask::getId));
+        for (DialTask task : runningTasks) {
+            try {
+                dispatchTaskWave(task);
+            } catch (Exception e) {
+                log.warn("Scheduler tick error for task {}: {}", task.getId(), e.getMessage());
+            }
+        }
+    }
+
+    private record PendingDialJob(
+            DialTask task,
+            DialLead lead,
+            SipLine line,
+            BotScript script,
+            Object compiledGraph,
+            String callUuid,
+            String dialMode,
+            LiveCallService.LiveCallState liveState
+    ) {
+        boolean chituReal() { return "chitu_ws".equals(dialMode); }
+        boolean sipReal() { return "sip_rtp".equals(dialMode); }
+        boolean realMedia() { return chituReal() || sipReal(); }
+    }
+
+    private void dispatchTaskWave(DialTask task) {
+        List<PendingDialJob> jobs = new ArrayList<>();
+        if (!dispatchLock.tryLock()) {
+            return;
+        }
+        try {
+            // Re-verify task is still running inside lock
+            DialTask fresh = taskMapper.selectById(task.getId());
+            if (fresh == null || !"running".equals(fresh.getStatus())) return;
+
+            int activeForTask = liveCallService.countActiveCallsForTask(fresh.getId());
+            int taskCap = fresh.getConcurrency() == null ? 1 : Math.max(1, fresh.getConcurrency());
+            int lineCap = taskCap;
+            SipLine line = fresh.getLineId() != null ? lineMapper.selectById(fresh.getLineId()) : null;
+            if (line != null) {
+                if (line.getEnabled() == null || line.getEnabled() == 0) return;
+                int activeForLine = liveCallService.countActiveCallsForLine(line.getId());
+                int maxLine = line.getConcurrencyLimit() == null ? 1 : Math.max(1, line.getConcurrencyLimit());
+                lineCap = Math.max(0, maxLine - activeForLine);
+            }
+
+            int slots = Math.min(Math.max(0, taskCap - activeForTask), lineCap);
+            if (slots <= 0) return;
+
+            int intervalSec = loadUserDialInterval(fresh.getOwnerUserId());
+            if (liveCallService.isWithinDialInterval(fresh.getOwnerUserId(), intervalSec)) {
+                return;
+            }
+
+            List<DialLead> pending = leadMapper.selectList(new LambdaQueryWrapper<DialLead>()
+                    .eq(DialLead::getTenantId, fresh.getTenantId())
+                    .eq(DialLead::getTaskId, fresh.getId())
+                    .eq(DialLead::getStatus, "pending")
+                    .orderByAsc(DialLead::getId)
+                    .last("LIMIT " + slots));
+
+            if (pending.isEmpty()) {
+                if (activeForTask == 0) {
+                    jdbcTemplate.update(
+                            "UPDATE dial_task SET status = 'paused', updated_at = ? WHERE id = ? AND status = 'running'",
+                            LocalDateTime.now(), fresh.getId()
+                    );
+                }
+                return;
+            }
+
+            Set<String> blacklist = loadActiveBlacklistSet(fresh.getTenantId());
+            BotScript script = scriptMapper.selectById(fresh.getScriptId());
+            if (script == null) return;
+            Map<String, Object> compiledScripts = botScriptService.buildAllCompiledScriptsForRuntime(fresh.getTenantId());
+            Object compiledGraph = compiledScripts.get(String.valueOf(script.getId()));
+            if (compiledGraph == null) return;
+
+            String lineDialMode = line == null || line.getDialMode() == null ? "sim" : line.getDialMode().trim().toLowerCase(Locale.ROOT);
+            if (!"chitu_ws".equals(lineDialMode) && !"sip_rtp".equals(lineDialMode)) {
+                lineDialMode = "sim";
+            }
+            for (DialLead lead : pending) {
+                if (blacklist.contains(lead.getPhone())) {
+                    LocalDateTime now = LocalDateTime.now();
+                    int updated = jdbcTemplate.update(
+                            "UPDATE dial_lead SET status = 'blocked_blacklist', updated_at = ? WHERE id = ? AND status = 'pending'",
+                            now, lead.getId()
+                    );
+                    if (updated > 0) {
+                        jdbcTemplate.update(
+                                "UPDATE dial_task SET done_count = done_count + 1, updated_at = ? WHERE id = ?",
+                                now, fresh.getId()
+                        );
+                    }
+                    continue;
+                }
+
+                String callUuid = "call-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+                int claimed = jdbcTemplate.update(
+                        "UPDATE dial_lead SET status = 'calling', last_call_uuid = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+                        callUuid, LocalDateTime.now(), lead.getId()
+                );
+                if (claimed == 0) continue;
+
+                LiveCallService.LiveCallState st = liveCallService.registerDialingCall(
+                        fresh.getTenantId(), fresh.getOwnerUserId(), fresh, lead, script.getName(), callUuid,
+                        "outbound", lineDialMode, ""
+                );
+                jobs.add(new PendingDialJob(fresh, lead, line, script, compiledGraph, callUuid, lineDialMode, st));
+            }
+        } finally {
+            // Release dispatchLock BEFORE network I/O (voice-runtime & Chitu CTI HTTP)
+            dispatchLock.unlock();
+        }
+
+        for (PendingDialJob job : jobs) {
+            Map<String, Object> vars = parseLeadVars(job.lead().getVarsJson(), job.lead().getCustomerName());
+            Map<String, Object> req = new LinkedHashMap<>();
+            req.put("callUuid", job.callUuid());
+            req.put("externalCallId", "");
+            req.put("dialMode", job.dialMode());
+            req.put("realMedia", job.realMedia());
+            req.put("tenantId", job.task().getTenantId());
+            req.put("taskId", job.task().getId());
+            req.put("scriptId", job.script().getId());
+            req.put("compiledGraph", job.compiledGraph());
+            req.put("phone", job.lead().getPhone());
+            req.put("customerName", job.lead().getCustomerName());
+            req.put("autoCustomer", !job.realMedia());
+            req.put("variables", vars);
+            if (job.line() != null) {
+                req.put("line", infraSyncService.toRuntimeLine(job.line()));
+            }
+
+            // Step 1: Pre-provision Python runtime session (and for sip_rtp, send real SIP INVITE)
+            Map<String, Object> res = runtimeClient.startLiveCallSafe(req);
+            if (!Boolean.TRUE.equals(res.get("accepted"))) {
+                String reason = str(res.get("detail"), "执行面离线");
+                rollbackFailedDialJob(job, reason, false);
+                log.warn("Paused task {} because voice-runtime rejected dial for {}: {}", job.task().getId(), maskPhone(job.lead().getPhone()), reason);
+                break;
+            }
+            if (job.sipReal()) {
+                String sipCid = str(res.get("externalCallId"), "");
+                if (!sipCid.isEmpty()) {
+                    liveCallService.bindExternalCallId(job.liveState(), "sip_rtp", sipCid);
+                }
+            }
+
+            // Step 2: For real Chitu WS lines, invoke encrypted CTI dial API & bind returned externalCallId
+            if (job.chituReal()) {
+                SipLine line = job.line();
+                Map<String, Object> extra = infraSyncService.parseLineExtra(line.getExtraJson());
+                String ext = (line.getWsExt() != null && !line.getWsExt().isBlank())
+                        ? line.getWsExt().trim()
+                        : (line.getUsername() == null ? "" : line.getUsername().trim());
+                String seat = str(extra.get("ctiSeatNumber"), "");
+                if (seat.isEmpty() && line.getOwnerUserId() != null) {
+                    SysUser owner = userMapper.selectById(line.getOwnerUserId());
+                    if (owner != null && owner.getSeatNumber() != null && !owner.getSeatNumber().isBlank()) {
+                        seat = owner.getSeatNumber().trim();
+                    }
+                }
+                if (seat.isEmpty()) seat = ext;
+                String customDialPath = str(extra.get("ctiDialPath"), "");
+
+                ChituCtiClient.DialResult dialRes = chituCtiClient.dialOutbound(
+                        ext, seat, job.lead().getPhone(), job.callUuid(), customDialPath
+                );
+                if (!dialRes.accepted()) {
+                    rollbackFailedDialJob(job, "赤兔外呼失败: " + dialRes.message(), true);
+                    auditLogService.record("scheduler", "CHITU_DIAL_FAILED", "dial_task",
+                            String.valueOf(job.task().getId()),
+                            "赤兔实线外呼失败（" + maskPhone(job.lead().getPhone()) + "）：" + dialRes.message());
+                    log.warn("Paused task {} because Chitu CTI dial failed for {}: {}", job.task().getId(), maskPhone(job.lead().getPhone()), dialRes.message());
+                    break;
+                }
+                String extId = dialRes.externalCallId();
+                liveCallService.bindExternalCallId(job.liveState(), "chitu_ws", extId);
+                if (extId != null && !extId.isBlank() && !extId.equals(job.callUuid())) {
+                    runtimeClient.bindCallAliasSafe(job.callUuid(), extId);
+                }
+            }
+        }
+    }
+
+    private void rollbackFailedDialJob(PendingDialJob job, String reason, boolean cleanupRuntime) {
+        if (cleanupRuntime) {
+            try {
+                runtimeClient.controlLiveCall(job.callUuid(), Map.of("action", "hangup"));
+            } catch (Exception ignored) {
+            }
+        }
+        LocalDateTime now = LocalDateTime.now();
+        liveCallService.abortFailedDial(job.liveState(), reason);
+        jdbcTemplate.update(
+                "UPDATE dial_lead SET status = 'pending', updated_at = ? WHERE id = ? AND status = 'calling'",
+                now, job.lead().getId()
+        );
+        jdbcTemplate.update(
+                "UPDATE dial_task SET status = 'paused', updated_at = ? WHERE id = ? AND status = 'running'",
+                now, job.task().getId()
+        );
+    }
+
+    private String maskPhone(String phone) {
+        if (phone == null || phone.length() < 7) return "***";
+        return phone.substring(0, 3) + "****" + phone.substring(phone.length() - 4);
+    }
+
+    // ==================== Helpers ====================
+
+    private DialTask requireTaskWritable(AuthUser user, Long taskId) {
+        DialTask t = taskMapper.selectById(taskId);
+        if (t == null || !Objects.equals(t.getTenantId(), user.tenantId())) {
+            throw new BizException(404, "外呼任务不存在");
+        }
+        if (!user.isAdmin() && !Objects.equals(t.getOwnerUserId(), user.id())) {
+            throw new BizException(403, "无权操作他人外呼任务");
+        }
+        return t;
+    }
+
+    private void recalcTaskTotal(Long taskId) {
+        long total = leadMapper.selectCount(new LambdaQueryWrapper<DialLead>().eq(DialLead::getTaskId, taskId));
+        long done = leadMapper.selectCount(new LambdaQueryWrapper<DialLead>()
+                .eq(DialLead::getTaskId, taskId)
+                .in(DialLead::getStatus, List.of("done", "blocked_blacklist")));
+        jdbcTemplate.update(
+                "UPDATE dial_task SET total_count = ?, done_count = ?, updated_at = ? WHERE id = ?",
+                (int) total, (int) done, LocalDateTime.now(), taskId
+        );
+    }
+
+    private Map<String, Object> parseLeadVars(String varsJson, String customerName) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (varsJson != null && !varsJson.isBlank()) {
+            try {
+                Map<?, ?> parsed = objectMapper.readValue(varsJson, Map.class);
+                parsed.forEach((k, v) -> {
+                    if (k != null && v != null) out.put(String.valueOf(k), v);
+                });
+            } catch (Exception ignored) {
+            }
+        }
+        out.putIfAbsent("name", customerName == null ? "" : customerName);
+        return out;
+    }
+
+    private int loadUserDialInterval(Long ownerUserId) {
+        if (ownerUserId == null) return 0;
+        UserPushConfig cfg = pushConfigMapper.selectOne(new LambdaQueryWrapper<UserPushConfig>()
+                .eq(UserPushConfig::getUserId, ownerUserId)
+                .eq(UserPushConfig::getSection, "more"));
+        if (cfg == null || cfg.getPayloadJson() == null) return 0;
+        try {
+            Map<?, ?> m = objectMapper.readValue(cfg.getPayloadJson(), Map.class);
+            return Math.max(0, toInt(m.get("dialIntervalSec"), 0));
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private Set<String> loadActiveBlacklistSet(Long tenantId) {
+        LocalDateTime now = LocalDateTime.now();
+        Set<String> set = new HashSet<>();
+        for (CallBlacklist b : blacklistMapper.selectList(new LambdaQueryWrapper<CallBlacklist>()
+                .eq(CallBlacklist::getTenantId, tenantId))) {
+            if (b.getExpireAt() == null || b.getExpireAt().isAfter(now)) {
+                set.add(b.getPhone());
+            }
+        }
+        return set;
+    }
+
+    private Map<Long, String> loadTaskNames(Long tenantId) {
+        Map<Long, String> m = new HashMap<>();
+        taskMapper.selectList(new LambdaQueryWrapper<DialTask>().eq(DialTask::getTenantId, tenantId))
+                .forEach(t -> m.put(t.getId(), t.getName()));
+        return m;
+    }
+
+    private Map<Long, String> loadScriptNames(Long tenantId) {
+        Map<Long, String> m = new HashMap<>();
+        scriptMapper.selectList(new LambdaQueryWrapper<BotScript>().eq(BotScript::getTenantId, tenantId))
+                .forEach(s -> m.put(s.getId(), s.getName()));
+        return m;
+    }
+
+    private Map<Long, String> loadLineNames(Long tenantId) {
+        Map<Long, String> m = new HashMap<>();
+        lineMapper.selectList(new LambdaQueryWrapper<SipLine>().eq(SipLine::getTenantId, tenantId))
+                .forEach(l -> m.put(l.getId(), l.getName()));
+        return m;
+    }
+
+    private Map<String, Object> toTaskView(DialTask t, Map<Long, String> scriptNames, Map<Long, String> lineNames) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", t.getId());
+        m.put("code", "TSK-" + (1000 + t.getId()));
+        m.put("name", t.getName());
+        m.put("scriptId", t.getScriptId());
+        m.put("script", scriptNames.getOrDefault(t.getScriptId(), "话术#" + t.getScriptId()));
+        m.put("lineId", t.getLineId());
+        m.put("line", t.getLineId() == null ? "自动分配线路" : lineNames.getOrDefault(t.getLineId(), "线路#" + t.getLineId()));
+        m.put("status", t.getStatus());
+        m.put("concurrency", t.getConcurrency());
+        m.put("activeCalls", liveCallService.countActiveCallsForTask(t.getId()));
+        m.put("total", t.getTotalCount() == null ? 0 : t.getTotalCount());
+        m.put("done", t.getDoneCount() == null ? 0 : t.getDoneCount());
+        m.put("connected", t.getConnectedCount() == null ? 0 : t.getConnectedCount());
+        m.put("intentAB", t.getIntentAbCount() == null ? 0 : t.getIntentAbCount());
+        m.put("updatedAt", t.getUpdatedAt() != null ? t.getUpdatedAt().format(FMT) : "");
+        return m;
+    }
+
+    private String toJson(Object obj) {
+        try {
+            return objectMapper.writeValueAsString(obj);
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    private Long toLong(Object v) {
+        if (v == null) return null;
+        if (v instanceof Number n) return n.longValue();
+        try {
+            String s = String.valueOf(v).trim();
+            return s.isEmpty() ? null : Long.parseLong(s);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private int toInt(Object v, int def) {
+        if (v instanceof Number n) return n.intValue();
+        try {
+            return Integer.parseInt(String.valueOf(v).trim());
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
+    private String str(Object v, String def) {
+        if (v == null) return def;
+        String s = String.valueOf(v).trim();
+        return s.isEmpty() ? def : s;
+    }
+}

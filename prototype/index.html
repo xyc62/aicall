@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>智能语音服务平台 · 交互原型</title>
+  <link rel="stylesheet" href="./styles.css?v=8" />
+</head>
+<body>
+  <div id="app-root"></div>
+  <div id="toast-root" class="toast-container" aria-live="polite"></div>
+
+  <!-- 可一键收起的预览状态控制条（默认收起态，左下角不遮挡画布/抽屉/发送栏） -->
+  <div id="preview-dock" class="preview-dock collapsed" role="region" aria-label="原型预览状态控制条">
+    <button type="button" id="dock-toggle-btn" class="btn btn-sm btn-soft" style="border-radius:999px;min-height:28px;" title="展开/收起状态切换条">预览状态</button>
+    <div class="dock-controls">
+      <div class="dock-group" title="登录状态切换">
+        <button type="button" class="dock-btn active" data-dock-auth="in">已登录</button>
+        <button type="button" class="dock-btn" data-dock-auth="out">未登录</button>
+      </div>
+      <div class="dock-group" title="页面数据状态切换">
+        <button type="button" class="dock-btn active" data-dock-state="normal">正常</button>
+        <button type="button" class="dock-btn" data-dock-state="empty">空态</button>
+        <button type="button" class="dock-btn" data-dock-state="loading">加载</button>
+        <button type="button" class="dock-btn" data-dock-state="error">报错</button>
+      </div>
+      <div class="dock-group" title="深浅双色模式">
+        <button type="button" class="dock-btn active" data-dock-theme="light">浅色</button>
+        <button type="button" class="dock-btn" data-dock-theme="dark">深色</button>
+      </div>
+      <div class="dock-group" title="PC与移动端预览切换">
+        <button type="button" class="dock-btn active" data-dock-device="pc">桌面端</button>
+        <button type="button" class="dock-btn" data-dock-device="mobile">375px移动端</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./data.js?v=8"></script>
+  <script src="./flow-editor.js?v=8"></script>
+  <script src="./pages.js?v=8"></script>
+  <script src="./app.js?v=8"></script>
+</body>
+</html>
