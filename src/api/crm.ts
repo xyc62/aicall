@@ -1,4 +1,4 @@
-import { apiRequest } from './http'
+import { apiRequest, appendTenantQuery } from './http'
 
 export interface CallRecordSummary {
   id: number
@@ -40,6 +40,9 @@ export interface CallRecordTurn {
 
 export interface CallRecordsResponse {
   records: CallRecordSummary[]
+  total?: number
+  page?: number
+  pageSize?: number
   summary: {
     total: number
     connected: number
@@ -141,12 +144,14 @@ export interface InboundRoutesResponse {
 }
 
 export const callRecordApi = {
-  list(params?: { q?: string; grade?: string; direction?: string; markedValid?: boolean; limit?: number }) {
+  list(params?: { q?: string; grade?: string; direction?: string; markedValid?: boolean; limit?: number; page?: number; pageSize?: number }) {
     const qs = new URLSearchParams()
     if (params?.q) qs.set('q', params.q)
     if (params?.grade) qs.set('grade', params.grade)
     if (params?.direction) qs.set('direction', params.direction)
     if (params?.markedValid) qs.set('markedValid', 'true')
+    if (params?.page) qs.set('page', String(params.page))
+    if (params?.pageSize) qs.set('pageSize', String(params.pageSize))
     if (params?.limit) qs.set('limit', String(params.limit))
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return apiRequest<CallRecordsResponse>(`/api/v1/calls/records${suffix}`)
@@ -160,8 +165,11 @@ export const callRecordApi = {
       body: { valid }
     })
   },
+  // Fetched by the browser itself (an <audio> element, a download link), so the tenant travels as a query parameter
   audioUrl(callUuid: string) {
-    return `/api/v1/calls/records/${encodeURIComponent(callUuid)}/audio?_t=${Date.now()}`
+    return appendTenantQuery(
+      `/api/v1/calls/records/${encodeURIComponent(callUuid)}/audio?_t=${Date.now()}`
+    )
   },
   exportUrl(params?: { q?: string; grade?: string; direction?: string; markedValid?: boolean }) {
     const qs = new URLSearchParams()
@@ -170,7 +178,7 @@ export const callRecordApi = {
     if (params?.direction) qs.set('direction', params.direction)
     if (params?.markedValid) qs.set('markedValid', 'true')
     qs.set('_t', String(Date.now()))
-    return `/api/v1/calls/records/export?${qs.toString()}`
+    return appendTenantQuery(`/api/v1/calls/records/export?${qs.toString()}`)
   },
   dashboard() {
     return apiRequest<DashboardStatsResponse>('/api/v1/stats/dashboard')

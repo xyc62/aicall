@@ -6,6 +6,9 @@
         <InfoTip text="按线路并发上限、通话黑名单前置拦截与账号拨打间隔并行调度外呼队列；启动后可在「正在呼叫」实时监看并人工接管。" />
       </div>
       <div class="header-ops">
+        <el-tag type="info" effect="plain" class="tabular">
+          租户并发 {{ tenantActiveCalls }} / {{ tenantMaxConcurrency }} 路
+        </el-tag>
         <el-button class="mob-touch" @click="loadTasks">刷新</el-button>
         <el-button class="mob-touch" type="success" plain @click="router.push('/call/calling')">进入正在呼叫</el-button>
         <el-button class="mob-touch" type="primary" @click="openCreate">+ 新建外呼任务</el-button>
@@ -13,7 +16,7 @@
     </div>
 
     <div class="app-card table-card" v-loading="loading">
-      <el-table v-if="!appStore.isMobile" :data="tasks" stripe style="width: 100%">
+      <el-table v-if="!appStore.isMobile" :data="tasks" stripe style="width: 100%" empty-text="暂无外呼任务，点击右上角「新建外呼任务」">
         <el-table-column label="任务名称" min-width="210">
           <template #default="{ row }">
             <div style="font-weight: 600">{{ row.name }}</div>
@@ -119,8 +122,8 @@
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="任务并发数（路）">
-          <el-input-number v-model="form.concurrency" :min="1" :max="50" />
+        <el-form-item :label="`任务并发数（路，租户上限 ${tenantMaxConcurrency} 路）`">
+          <el-input-number v-model="form.concurrency" :min="1" :max="tenantMaxConcurrency" />
         </el-form-item>
         <el-form-item label="初始待呼名单（可选，每行：号码,姓名,公司）">
           <el-input
@@ -158,6 +161,8 @@ let pollingInFlight = false
 const tasks = ref<DialTaskView[]>([])
 const scripts = ref<DialTaskListResponse['scripts']>([])
 const lines = ref<DialTaskListResponse['lines']>([])
+const tenantMaxConcurrency = ref(50)
+const tenantActiveCalls = ref(0)
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const form = reactive({
@@ -177,6 +182,12 @@ async function loadTasks(silent = false) {
     tasks.value = res.tasks || []
     scripts.value = res.scripts || []
     lines.value = res.lines || []
+    if (typeof res.tenantMaxConcurrency === 'number' && res.tenantMaxConcurrency > 0) {
+      tenantMaxConcurrency.value = res.tenantMaxConcurrency
+    }
+    if (typeof res.tenantActiveCalls === 'number' && res.tenantActiveCalls >= 0) {
+      tenantActiveCalls.value = res.tenantActiveCalls
+    }
   } catch (e: unknown) {
     if (!silent) ElMessage.error(e instanceof Error ? e.message : '加载外呼任务失败')
   } finally {
@@ -193,7 +204,7 @@ function openCreate() {
   form.name = ''
   form.scriptId = scripts.value[0]?.id ?? null
   form.lineId = lines.value[0]?.id ?? null
-  form.concurrency = 2
+  form.concurrency = Math.min(2, tenantMaxConcurrency.value)
   form.initialLeadsText = ''
   createOpen.value = true
 }

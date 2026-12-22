@@ -47,6 +47,8 @@ export interface DialTaskListResponse {
   tasks: DialTaskView[]
   scripts: { id: number; name: string; enabled: boolean }[]
   lines: { id: number; name: string; enabled: boolean; concurrencyLimit: number; mediaTransport: string }[]
+  tenantMaxConcurrency?: number
+  tenantActiveCalls?: number
 }
 
 export interface LiveChatMsg {
@@ -62,8 +64,12 @@ export interface LiveChatMsg {
   loseFlag?: boolean
 }
 
+export type DialMode = 'sim' | 'chitu_ws' | 'sip_rtp'
+
 export interface LiveCallView {
   uuid: string
+  externalCallId?: string
+  dialMode?: DialMode
   phone: string
   username: string
   companyName: string
@@ -84,6 +90,13 @@ export interface LiveCallView {
   chatList: LiveChatMsg[]
 }
 
+export interface QuickDialLineOption {
+  id: number
+  name: string
+  dialMode: DialMode
+  concurrencyLimit: number
+}
+
 export interface LiveCallsOverview {
   waitCount: number
   callingCount: number
@@ -94,6 +107,8 @@ export interface LiveCallsOverview {
   sipOnline: boolean
   sipExt: string
   wsClients: number
+  /** 启用线路摘要；旧版控制面不下发该字段 */
+  lines?: QuickDialLineOption[]
 }
 
 export interface LiveCallsSnapshot {
@@ -149,7 +164,15 @@ export const dialApi = {
   getLiveCalls() {
     return apiRequest<LiveCallsSnapshot>('/api/v1/calls/live')
   },
-  quickDial(payload?: { phone?: string; customerName?: string; companyName?: string; scriptId?: number; autoCustomer?: boolean }) {
+  quickDial(payload?: {
+    phone?: string
+    customerName?: string
+    companyName?: string
+    scriptId?: number
+    /** 0 / null = 不绑定线路（模拟联调）；其余为线路 id，呼叫模式随线路 */
+    lineId?: number | null
+    autoCustomer?: boolean
+  }) {
     return apiRequest<LiveCallView>('/api/v1/calls/live/quick-dial', { method: 'POST', body: payload || {} })
   },
   setMonitor(callUuid: string, enabled: boolean) {

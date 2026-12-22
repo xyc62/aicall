@@ -1,4 +1,4 @@
-import { apiRequest } from './http'
+import { apiRequest, appendTenantQuery } from './http'
 import type {
   AfterCallRule,
   BotGroup,
@@ -9,6 +9,7 @@ import type {
   ScriptItem,
   ScriptSettings,
   SemanticLabel,
+  SystemKeywordLibrary,
   TrainBatchRecord
 } from '@/types/domain'
 
@@ -36,6 +37,31 @@ export interface CompileReloadResponse {
   kbCount: number
   runtimeSynced?: boolean
   runtimeSync: Record<string, unknown>
+}
+
+export interface ScriptExportPackage {
+  format: string
+  schemaVersion: number
+  exportedAt: string
+  script: {
+    name: string
+    category: string
+    industry: string
+    subIndustry: string
+    desc: string
+  }
+  flows: Record<FlowType, ScriptFlow[]>
+  kbGroups: KnowledgeGroup[]
+  kbItems: KnowledgeItem[]
+  afterCallRules: AfterCallRule[]
+  settings: ScriptSettings
+}
+
+export interface ScriptImportResponse {
+  script: ScriptItem
+  importedFlowCount: number
+  importedNodeCount: number
+  importedKbCount: number
 }
 
 export interface SimDecisionTrace {
@@ -116,6 +142,9 @@ export interface AvailableCloneVoice {
 }
 
 export const botApi = {
+  getSystemKeywords() {
+    return apiRequest<SystemKeywordLibrary>('/api/v1/bot/system-keywords')
+  },
   listGroups() {
     return apiRequest<BotGroup[]>('/api/v1/bot/groups')
   },
@@ -155,6 +184,17 @@ export const botApi = {
   },
   publishScript(scriptId: number) {
     return apiRequest<CompileReloadResponse>(`/api/v1/bot/scripts/${scriptId}/publish`, { method: 'POST' })
+  },
+  exportScript(scriptId: number) {
+    return apiRequest<ScriptExportPackage>(`/api/v1/bot/scripts/${scriptId}/export`)
+  },
+  importScript(payload: {
+    name?: string
+    groupId?: number
+    category?: string
+    packageData: Record<string, unknown>
+  }) {
+    return apiRequest<ScriptImportResponse>('/api/v1/bot/scripts/import', { method: 'POST', body: payload })
   },
   deleteScript(scriptId: number) {
     return apiRequest<{ deleted: boolean }>(`/api/v1/bot/scripts/${scriptId}`, { method: 'DELETE' })
@@ -224,8 +264,9 @@ export const botApi = {
       pregen: Record<string, unknown>
     }>('/api/v1/bot/voices', { method: 'POST', body })
   },
+  // Played straight from the URL by an <audio> element, so the tenant travels as a query parameter
   cloneVoicePreviewUrl(id: number, kind: 'auto' | 'ref' | 'synth' = 'auto') {
-    return `/api/v1/bot/voices/${id}/preview?kind=${kind}&_t=${Date.now()}`
+    return appendTenantQuery(`/api/v1/bot/voices/${id}/preview?kind=${kind}&_t=${Date.now()}`)
   },
   listScriptAudio(scriptId: number) {
     return apiRequest<{ scriptId: number; items: Record<string, ScriptAudioMeta>; offline?: boolean }>(
@@ -233,7 +274,9 @@ export const botApi = {
     )
   },
   scriptAudioUrl(scriptId: number, itemKey: string) {
-    return `/api/v1/bot/scripts/${scriptId}/audio/${encodeURIComponent(itemKey)}?_t=${Date.now()}`
+    return appendTenantQuery(
+      `/api/v1/bot/scripts/${scriptId}/audio/${encodeURIComponent(itemKey)}?_t=${Date.now()}`
+    )
   },
   synthesizeScriptAudio(
     scriptId: number,

@@ -185,7 +185,7 @@ import {
   type ViewportTransform
 } from '@vue-flow/core'
 import { Background } from '@vue-flow/background'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Edit } from '@element-plus/icons-vue'
 import { useAiCallStore } from '@/stores/aicall'
 import { useAppStore } from '@/stores/app'
@@ -256,6 +256,29 @@ function getBranchColor(b: FlowBranch | { attr: string; sysName: string | null }
   if (b.attr === '否定' || b.sysName === 'SYS_DENY') return '#d97706'
   if (b.attr === '肯定' || b.sysName === 'SYS_ACCEPT') return '#2563eb'
   return '#64748b'
+}
+
+/** The branches a new node starts with. The shared 肯定 / 否定 / 拒绝 words arrive from the system keyword library
+ *  through inheritance, so "keys" stays empty until the owner adds words specific to this node. */
+function defaultBranches(baseId: number): FlowBranch[] {
+  const make = (n: number, title: string, sysName: FlowBranch['sysName'], attr: FlowBranch['attr'], score: number): FlowBranch => ({
+    id: baseId + n,
+    title,
+    sysName,
+    attr,
+    checked: true,
+    useSysKeys: sysName !== 'SYS_UNKNOW',
+    keys: '',
+    ask: '',
+    score,
+    targetNodeId: null
+  })
+  return [
+    make(1, '拒绝', 'SYS_REFUSE', '拒绝', 0),
+    make(2, '否定', 'SYS_DENY', '否定', 0),
+    make(3, '肯定', 'SYS_ACCEPT', '肯定', 5),
+    { ...make(4, '未识别', 'SYS_UNKNOW', '默认', 0), locked: true }
+  ]
 }
 
 // 转换为 Vue Flow Nodes
@@ -378,11 +401,7 @@ function addSubflow() {
         responseSpeed: 1004,
         sendSms: false,
         smsTemplateId: 101,
-        branches: [
-          { id: 1, title: '肯定', sysName: 'SYS_ACCEPT', attr: '肯定', checked: true, keys: '可以,好的,是的', ask: '', score: 5, targetNodeId: null },
-          { id: 2, title: '拒绝', sysName: 'SYS_REFUSE', attr: '拒绝', checked: true, keys: '不需要,不用了', ask: '', score: 0, targetNodeId: null },
-          { id: 3, title: '未识别', sysName: 'SYS_UNKNOW', attr: '默认', checked: true, locked: true, keys: '未匹配兜底', ask: '', score: 0, targetNodeId: null }
-        ]
+        branches: defaultBranches(0)
       }
     ]
   })
@@ -415,7 +434,7 @@ function commitRename(id: number) {
   renamingId.value = null
 }
 
-function deleteSubflow(id: number) {
+async function deleteSubflow(id: number) {
   const list = flowList.value
   if (props.flowType === 10 && list.length <= 1) {
     ElMessage.warning('主流程至少保留 1 个子流程')
@@ -423,7 +442,23 @@ function deleteSubflow(id: number) {
   }
   const idx = list.findIndex(f => f.id === id)
   if (idx === -1) return
-  const [removed] = list.splice(idx, 1)
+  const target = list[idx]
+  try {
+    await ElMessageBox.confirm(
+      `确认删除流程「${target.name}」（共 ${target.nodes.length} 个节点）？删除后将自动保存且不可撤销。`,
+      '删除流程确认',
+      {
+        type: 'warning',
+        confirmButtonText: '确认删除',
+        cancelButtonText: '取消'
+      }
+    )
+  } catch {
+    return
+  }
+  const latestIdx = list.findIndex(f => f.id === id)
+  if (latestIdx === -1) return
+  const [removed] = list.splice(latestIdx, 1)
   if (props.flowType === 10) {
     ;[...aiStore.flows[10], ...aiStore.flows[20]].forEach(fl =>
       fl.nodes.forEach(n => {
@@ -497,12 +532,7 @@ function addNode(type: NodeTypeCode, pos?: { x: number; y: number }) {
           responseSpeed: 1004,
           sendSms: false,
           smsTemplateId: 101,
-          branches: [
-            { id: id + 1, title: '肯定', sysName: 'SYS_ACCEPT', attr: '肯定', checked: true, keys: '是的,可以,好的', ask: '', score: 5, targetNodeId: null },
-            { id: id + 2, title: '否定', sysName: 'SYS_DENY', attr: '否定', checked: true, keys: '不是,没有', ask: '', score: 0, targetNodeId: null },
-            { id: id + 3, title: '拒绝', sysName: 'SYS_REFUSE', attr: '拒绝', checked: true, keys: '不需要,挂了', ask: '', score: 0, targetNodeId: null },
-            { id: id + 4, title: '未识别', sysName: 'SYS_UNKNOW', attr: '默认', checked: true, locked: true, keys: '未匹配兜底', ask: '', score: 0, targetNodeId: null }
-          ]
+          branches: defaultBranches(id)
         }
 
   flow.nodes.push(newNode)

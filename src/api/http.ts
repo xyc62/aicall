@@ -16,8 +16,48 @@ type AuthHooks = {
 
 let authHooks: AuthHooks = {}
 
+const SUPER_TENANT_KEY = 'aicall_super_tenant_id'
+
+export function getOverrideTenantId(): number | null {
+  try {
+    const raw = localStorage.getItem(SUPER_TENANT_KEY)
+    if (!raw) return null
+    const n = Number(raw)
+    return Number.isInteger(n) && n > 0 ? n : null
+  } catch {
+    return null
+  }
+}
+
+export function setOverrideTenantId(tenantId: number | null) {
+  try {
+    if (tenantId && tenantId > 0) {
+      localStorage.setItem(SUPER_TENANT_KEY, String(tenantId))
+    } else {
+      localStorage.removeItem(SUPER_TENANT_KEY)
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function registerAuthHooks(hooks: AuthHooks) {
   authHooks = hooks
+}
+
+/**
+ * The tenant a super admin is viewing, as a query parameter. `<audio src>`, download links and anything else the
+ * browser fetches by URL cannot carry the X-Tenant-Id header that apiRequest sends, so for those the backend reads
+ * the same switch from `tenantId`. Links built for ordinary users are returned untouched.
+ */
+export function appendTenantQuery(url: string): string {
+  const tenantId = getOverrideTenantId()
+  if (tenantId === null || !url) return url
+  const hashAt = url.indexOf('#')
+  const base = hashAt >= 0 ? url.slice(0, hashAt) : url
+  const hash = hashAt >= 0 ? url.slice(hashAt) : ''
+  const sep = /[?&]$/.test(base) ? '' : base.includes('?') ? '&' : '?'
+  return `${base}${sep}tenantId=${tenantId}${hash}`
 }
 
 interface RequestOptions {
@@ -36,6 +76,10 @@ export async function apiRequest<T>(path: string, opts: RequestOptions = {}): Pr
 
   const headers: Record<string, string> = {
     'Cache-Control': 'no-cache'
+  }
+  const overrideTenantId = getOverrideTenantId()
+  if (overrideTenantId !== null) {
+    headers['X-Tenant-Id'] = String(overrideTenantId)
   }
   if (opts.body !== undefined) {
     headers['Content-Type'] = 'application/json'

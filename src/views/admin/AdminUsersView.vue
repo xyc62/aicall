@@ -3,9 +3,23 @@
     <div class="page-header">
       <div class="page-title-row">
         <h1 class="page-title">账号与权限管理</h1>
-        <InfoTip text="仅系统管理员可维护账号与角色；删除员工时自动解绑其名下线路，系统至少保留一名启用状态的管理员。" />
+        <InfoTip
+          :text="appStore.isSuperAdmin
+            ? '平台超管可按企业筛选并管理全平台账号；企业管理员仅可管理本企业账号。删除员工时自动解绑其名下线路。'
+            : '您当前管理本企业账号；可创建企业管理员与普通坐席，删除员工时自动解绑其名下线路。'"
+        />
       </div>
       <div class="header-actions">
+        <el-select
+          v-if="appStore.isSuperAdmin"
+          v-model="selectedTenantId"
+          clearable
+          placeholder="全部企业"
+          style="width: 180px"
+          @change="loadUsers"
+        >
+          <el-option v-for="t in tenants" :key="t.id" :label="`${t.name} (${t.code})`" :value="t.id" />
+        </el-select>
         <el-button @click="loadUsers" :loading="loading">刷新</el-button>
         <el-button type="primary" @click="openCreate">新增账号</el-button>
       </div>
@@ -13,13 +27,16 @@
 
     <div class="app-card table-card">
       <!-- 桌面端表格 -->
-      <el-table v-if="!appStore.isMobile" :data="users" v-loading="loading" stripe style="width: 100%">
+      <el-table v-if="!appStore.isMobile" :data="users" v-loading="loading" stripe style="width: 100%" empty-text="暂无账号数据">
+        <el-table-column v-if="appStore.isSuperAdmin" prop="tenantName" label="所属企业" min-width="130">
+          <template #default="{ row }">{{ row.tenantName || `#${row.tenantId}` }}</template>
+        </el-table-column>
         <el-table-column prop="username" label="账号" min-width="120" />
         <el-table-column prop="displayName" label="姓名" min-width="110" />
-        <el-table-column label="角色" width="105">
+        <el-table-column label="角色" width="120">
           <template #default="{ row }">
-            <el-tag :type="row.role === 'ADMIN' ? 'danger' : 'info'" size="small">
-              {{ row.role === 'ADMIN' ? '管理员' : '普通坐席' }}
+            <el-tag :type="roleTagType(row.role)" size="small">
+              {{ roleLabel(row.role) }}
             </el-tag>
           </template>
         </el-table-column>
@@ -56,11 +73,12 @@
               <strong>{{ row.displayName }}</strong>
               <span class="muted">@{{ row.username }}</span>
             </div>
-            <el-tag :type="row.role === 'ADMIN' ? 'danger' : 'info'" size="small">
-              {{ row.role === 'ADMIN' ? '管理员' : '坐席' }}
+            <el-tag :type="roleTagType(row.role)" size="small">
+              {{ roleLabel(row.role) }}
             </el-tag>
           </div>
           <div class="m-meta">
+            <span v-if="appStore.isSuperAdmin">企业：{{ row.tenantName || `#${row.tenantId}` }}</span>
             <span>坐席号：{{ row.seatNumber || '-' }}</span>
             <span>绑定线路：{{ row.lines.length }} 条</span>
           </div>
@@ -76,9 +94,14 @@
       </div>
     </div>
 
-    <!-- 新增 / 编辑弹窗（不含意向推送配置） -->
-    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑账号' : '新增账号'" width="min(500px, 94vw)" destroy-on-close>
+    <!-- 新增 / 编辑弹窗 -->
+    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑账号' : '新增账号'" width="min(520px, 94vw)" destroy-on-close>
       <el-form label-position="top" :model="form">
+        <el-form-item v-if="appStore.isSuperAdmin && !editingId" label="所属企业" required>
+          <el-select v-model="form.tenantId" style="width: 100%" placeholder="选择所属企业">
+            <el-option v-for="t in tenants" :key="t.id" :label="`${t.name} (${t.code})`" :value="t.id" />
+          </el-select>
+        </el-form-item>
         <div class="form-grid-2">
           <el-form-item label="登录账号" required>
             <el-input v-model="form.username" :disabled="Boolean(editingId)" placeholder="如 zhangsan" />
@@ -91,7 +114,8 @@
           <el-form-item label="角色权限" required>
             <el-select v-model="form.role" style="width: 100%">
               <el-option label="普通坐席 (EMPLOYEE)" value="EMPLOYEE" />
-              <el-option label="系统管理员 (ADMIN)" value="ADMIN" />
+              <el-option label="企业管理员 (TENANT_ADMIN)" value="TENANT_ADMIN" />
+              <el-option v-if="appStore.isSuperAdmin" label="平台超管 (SUPER_ADMIN)" value="SUPER_ADMIN" />
             </el-select>
           </el-form-item>
           <el-form-item v-if="!editingId" label="初始密码（≥6位）" required>
@@ -102,7 +126,7 @@
           </el-form-item>
         </div>
         <el-form-item v-if="!editingId" label="CTI 坐席号">
-          <el-input v-model="form.seatNumber" placeholder="如 10004_1001（选填）" />
+          <el-input v-model="form.seatNumber" placeholder="如 10004_1001（选填，全平台唯一）" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -119,27 +143,45 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import InfoTip from '@/components/InfoTip.vue'
-import type { AdminUserItem } from '@/types/domain'
+import type { AdminTenantItem, AdminUserItem, UserRole } from '@/types/domain'
 
 const appStore = useAppStore()
 const users = ref<AdminUserItem[]>([])
+const tenants = ref<AdminTenantItem[]>([])
+const selectedTenantId = ref<number | null>(null)
 const loading = ref(false)
 const saving = ref(false)
 const dialogVisible = ref(false)
 const editingId = ref<number | null>(null)
 
 const form = reactive({
+  tenantId: 1 as number,
   username: '',
   displayName: '',
   password: '',
-  role: 'EMPLOYEE' as 'ADMIN' | 'EMPLOYEE',
+  role: 'EMPLOYEE' as UserRole,
   seatNumber: ''
 })
+
+function roleLabel(role: string) {
+  if (role === 'SUPER_ADMIN') return '平台超管'
+  if (role === 'TENANT_ADMIN' || role === 'ADMIN') return '企业管理员'
+  return '普通坐席'
+}
+
+function roleTagType(role: string): 'danger' | 'warning' | 'info' {
+  if (role === 'SUPER_ADMIN') return 'danger'
+  if (role === 'TENANT_ADMIN' || role === 'ADMIN') return 'warning'
+  return 'info'
+}
 
 async function loadUsers() {
   loading.value = true
   try {
-    users.value = await adminApi.listUsers()
+    if (appStore.isSuperAdmin && !tenants.value.length) {
+      tenants.value = await adminApi.listTenants()
+    }
+    users.value = await adminApi.listUsers(selectedTenantId.value)
   } catch (e) {
     ElMessage.error((e as Error).message)
   } finally {
@@ -150,6 +192,7 @@ async function loadUsers() {
 function openCreate() {
   editingId.value = null
   Object.assign(form, {
+    tenantId: selectedTenantId.value || appStore.user?.tenantId || 1,
     username: '',
     displayName: '',
     password: '',
@@ -162,10 +205,11 @@ function openCreate() {
 function openEdit(row: AdminUserItem) {
   editingId.value = row.id
   Object.assign(form, {
+    tenantId: row.tenantId,
     username: row.username,
     displayName: row.displayName,
     password: '',
-    role: row.role,
+    role: row.role === 'ADMIN' ? 'TENANT_ADMIN' : row.role,
     seatNumber: row.seatNumber
   })
   dialogVisible.value = true
@@ -183,6 +227,7 @@ async function submitUser() {
       ElMessage.success('账号已更新')
     } else {
       await adminApi.createUser({
+        tenantId: appStore.isSuperAdmin ? form.tenantId : undefined,
         username: form.username,
         displayName: form.displayName,
         password: form.password,
@@ -249,7 +294,7 @@ onMounted(loadUsers)
 .page-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .page-title-row { display: flex; align-items: center; gap: 8px; }
 .page-title { margin: 0; font-size: 18px; font-weight: 700; }
-.header-actions { display: flex; gap: 8px; }
+.header-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .table-card { padding: 14px; }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .muted { color: var(--app-text-muted); font-size: 12px; }

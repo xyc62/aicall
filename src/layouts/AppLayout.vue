@@ -48,11 +48,28 @@
 
         <button type="button" class="calling-pill desktop-only" @click="go('/call/calling')">
           <span class="pulse-dot" />
-          <span class="tabular">正在呼叫 {{ aiStore.liveTalkingCount }}</span>
+          <span>正在呼叫</span>
         </button>
       </div>
 
       <div class="topbar-right">
+        <el-select
+          v-if="appStore.isSuperAdmin && appStore.tenants.length > 0"
+          :model-value="appStore.activeTenantId"
+          size="small"
+          class="tenant-switcher desktop-only"
+          :class="{ 'is-foreign-tenant': appStore.activeTenantId !== 1 }"
+          placeholder="切换企业视角"
+          @change="handleSwitchTenant"
+        >
+          <el-option
+            v-for="t in appStore.tenants"
+            :key="t.id"
+            :label="`视角：${t.name}`"
+            :value="t.id"
+          />
+        </el-select>
+
         <el-tooltip content="工作提醒" placement="bottom">
           <el-button class="desktop-only" text circle aria-label="工作提醒" @click="go('/crm/workremain')">
             <el-icon :size="16"><Bell /></el-icon>
@@ -75,7 +92,18 @@
           </button>
           <template #dropdown>
             <el-dropdown-menu>
-              <el-dropdown-item disabled>{{ appStore.isAdmin ? '系统管理员 (ADMIN)' : '普通坐席 (EMPLOYEE)' }}</el-dropdown-item>
+              <el-dropdown-item disabled>
+                {{
+                  appStore.isSuperAdmin
+                    ? '平台超管 (SUPER_ADMIN)'
+                    : appStore.isTenantAdmin
+                      ? '企业管理员 (TENANT_ADMIN)'
+                      : '普通坐席 (EMPLOYEE)'
+                }}
+              </el-dropdown-item>
+              <el-dropdown-item v-if="appStore.user?.tenantName" disabled>
+                所属企业：{{ appStore.user.tenantName }}
+              </el-dropdown-item>
               <el-dropdown-item command="calling" divided>正在呼叫监看</el-dropdown-item>
               <el-dropdown-item v-if="appStore.isAdmin" command="admin">进入系统管理</el-dropdown-item>
               <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
@@ -181,7 +209,7 @@
 
       <!-- 主内容路由视图 -->
       <main class="main-viewport">
-        <router-view />
+        <router-view :key="appStore.activeTenantId" />
       </main>
     </div>
 
@@ -228,10 +256,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import {
   Bell,
+  ChatDotRound,
   Cpu,
   DataAnalysis,
   Document,
@@ -263,30 +293,56 @@ const userInitial = computed(() => (appStore.user?.displayName || appStore.user?
 
 const currentNavGroups = computed(() => {
   if (appStore.topModule === 'admin' && appStore.isAdmin) {
+    if (appStore.isSuperAdmin) {
+      return [
+        {
+          label: '租户与账号',
+          short: '租户',
+          items: [
+            { path: '/admin/tenants', title: '企业租户管理', icon: HomeFilled },
+            { path: '/admin/users', title: '账号与权限', icon: UserFilled },
+            { path: '/admin/lines', title: 'SIP/WS线路', icon: Phone },
+            { path: '/admin/engines', title: 'AI引擎配置', icon: Setting }
+          ]
+        },
+        {
+          label: '对话策略',
+          short: '对话',
+          items: [{ path: '/admin/keywords', title: '系统关键词', icon: ChatDotRound }]
+        },
+        {
+          label: '风控与拦截',
+          short: '风控',
+          items: [
+            { path: '/admin/shield', title: '天盾拦截配置', icon: Warning },
+            { path: '/admin/blacklist', title: '通话黑名单', icon: Warning }
+          ]
+        },
+        {
+          label: '语音与观测',
+          short: '观测',
+          items: [
+            { path: '/admin/voices', title: '音色克隆审核', icon: Cpu },
+            { path: '/admin/monitor', title: '系统监控审计', icon: DataAnalysis }
+          ]
+        }
+      ]
+    }
     return [
       {
-        label: '基础设施',
-        short: '基础',
+        label: '企业管理',
+        short: '企业',
         items: [
           { path: '/admin/users', title: '账号与权限', icon: UserFilled },
-          { path: '/admin/lines', title: 'SIP/WS线路', icon: Phone },
-          { path: '/admin/engines', title: 'AI引擎配置', icon: Setting }
+          { path: '/admin/lines', title: '企业线路分配', icon: Phone }
         ]
       },
       {
-        label: '风控与拦截',
+        label: '风控与语音',
         short: '风控',
         items: [
-          { path: '/admin/shield', title: '天盾拦截配置', icon: Warning },
-          { path: '/admin/blacklist', title: '通话黑名单', icon: Warning }
-        ]
-      },
-      {
-        label: '语音与观测',
-        short: '观测',
-        items: [
-          { path: '/admin/voices', title: '音色克隆审核', icon: Cpu },
-          { path: '/admin/monitor', title: '系统监控审计', icon: DataAnalysis }
+          { path: '/admin/blacklist', title: '通话黑名单', icon: Warning },
+          { path: '/admin/voices', title: '音色克隆审核', icon: Cpu }
         ]
       }
     ]
@@ -297,9 +353,9 @@ const currentNavGroups = computed(() => {
         label: '客户中心',
         short: '客户',
         items: [
-          { path: '/crm/mycustomer', title: '我的客户', icon: UserFilled, badge: aiStore.customers.length },
-          { path: '/crm/sea', title: '客户公海', icon: UserFilled, badge: aiStore.seaCustomers.length },
-          { path: '/crm/workremain', title: '工作提醒', icon: Bell, badge: 3 },
+          { path: '/crm/mycustomer', title: '我的客户', icon: UserFilled },
+          { path: '/crm/sea', title: '客户公海', icon: UserFilled },
+          { path: '/crm/workremain', title: '工作提醒', icon: Bell },
           { path: '/crm/dialrecord', title: '通话记录', icon: Phone }
         ]
       }
@@ -315,8 +371,8 @@ const currentNavGroups = computed(() => {
       label: 'AI呼叫中心',
       short: '呼叫',
       items: [
-        { path: '/call/calling', title: '正在呼叫', icon: PhoneFilled, badge: aiStore.liveTalkingCount },
-        { path: '/dialcenter/multtask', title: '多任务呼叫', icon: Phone, badge: aiStore.tasks.length },
+        { path: '/call/calling', title: '正在呼叫', icon: PhoneFilled },
+        { path: '/dialcenter/multtask', title: '多任务呼叫', icon: Phone },
         { path: '/dialcenter/callout', title: '呼出记录', icon: List },
         { path: '/masscall/calllist', title: '名单数据', icon: Document },
         { path: '/dialcenter/callin', title: '呼入接待', icon: Phone },
@@ -328,7 +384,7 @@ const currentNavGroups = computed(() => {
       label: 'AI引擎',
       short: '引擎',
       items: [
-        { path: '/bot/botview', title: 'BOT管理', icon: Cpu, badge: aiStore.scripts.length },
+        { path: '/bot/botview', title: 'BOT管理', icon: Cpu, badge: aiStore.botLoaded ? aiStore.scripts.length : undefined },
         { path: '/bot/semantemelabel', title: '语义标签', icon: PriceTag }
       ]
     },
@@ -356,10 +412,29 @@ function switchTopModule(mod: TopModuleKey, navigate = true) {
   appStore.topModule = mod
   if (navigate) {
     if (mod === 'crm') go('/crm/mycustomer')
-    else if (mod === 'admin') go('/admin/monitor')
+    else if (mod === 'admin') go(appStore.isSuperAdmin ? '/admin/tenants' : '/admin/users')
     else go('/bot/botview')
   }
 }
+
+async function handleSwitchTenant(tenantId: number) {
+  await appStore.switchTenant(tenantId)
+  const target = appStore.tenants.find(t => t.id === tenantId)
+  ElMessage.success(`已切换至「${target?.name || `#${tenantId}`}」企业视角`)
+}
+
+onMounted(() => {
+  if (appStore.isSuperAdmin) {
+    void appStore.loadTenants()
+  }
+})
+
+watch(
+  () => appStore.isSuperAdmin,
+  isSuper => {
+    if (isSuper) void appStore.loadTenants(true)
+  }
+)
 
 async function handleUserCommand(cmd: string) {
   if (cmd === 'calling') {
@@ -399,6 +474,12 @@ async function handleUserCommand(cmd: string) {
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+.tenant-switcher {
+  width: 175px;
+}
+.tenant-switcher.is-foreign-tenant :deep(.el-select__wrapper) {
+  box-shadow: 0 0 0 1px var(--el-color-warning) inset;
 }
 .brand {
   display: flex;

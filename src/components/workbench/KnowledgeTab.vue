@@ -134,8 +134,16 @@
                 </div>
                 <el-input v-model="v.text" type="textarea" :rows="3" maxlength="200" show-word-limit />
                 <div class="voice-ops">
-                  <el-button size="small" @click="ElMessage.info(`正在试听知识库语音 #${idx + 1}`)">试听</el-button>
-                  <el-button size="small" @click="v.recorded = true; ElMessage.success('音频已上传')">上传录音</el-button>
+                  <el-tag type="info" size="small">请在「录音与合成」页签上传或合成真实音频</el-tag>
+                  <el-button
+                    v-if="draft.voices.length > 1"
+                    size="small"
+                    type="danger"
+                    plain
+                    @click="draft.voices.splice(idx, 1)"
+                  >
+                    删除
+                  </el-button>
                 </div>
               </div>
               <el-button type="primary" plain size="small" @click="addVoice">+ 添加轮播回答语音</el-button>
@@ -256,7 +264,10 @@ function saveDraft() {
   draft.value.title = draft.value.title.trim()
   draft.value.keys = draft.value.keys.trim()
   draft.value.multiTurn = draft.value.answerType === 'multi'
-  draft.value.isRecord = draft.value.voices.length > 0 && draft.value.voices.every(v => v.recorded) ? 1 : 0
+  // 保持真实录音状态（由「录音与合成」页签以磁盘文件为准同步），新条目默认未录音
+  if (isNewDraft.value) {
+    draft.value.isRecord = 0
+  }
   const idx = aiStore.kbItems.findIndex(k => k.id === draft.value!.id)
   if (idx !== -1) {
     aiStore.kbItems[idx] = draft.value

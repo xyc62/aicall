@@ -43,7 +43,7 @@
         <el-button class="mob-touch" @click="loadData">查询</el-button>
       </div>
 
-      <el-table v-if="!appStore.isMobile" :data="leads" stripe style="width: 100%">
+      <el-table v-if="!appStore.isMobile" :data="leads" stripe style="width: 100%" empty-text="暂无名单数据，点击右上角导入">
         <el-table-column prop="phone" label="客户号码" width="140" class-name="tabular" />
         <el-table-column prop="customerName" label="客户姓名" width="120" />
         <el-table-column prop="batchNo" label="所属批次" min-width="150" show-overflow-tooltip />

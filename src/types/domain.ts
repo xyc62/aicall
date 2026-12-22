@@ -7,23 +7,51 @@ export interface UserLineBrief {
   mediaTransport: string
 }
 
+export type UserRole = 'SUPER_ADMIN' | 'TENANT_ADMIN' | 'ADMIN' | 'EMPLOYEE'
+
 export interface AuthUserProfile {
   id: number
+  tenantId: number
+  tenantName?: string
   username: string
   displayName: string
-  role: 'ADMIN' | 'EMPLOYEE' | string
+  role: UserRole | string
   isAdmin: boolean
+  isSuperAdmin?: boolean
+  isTenantAdmin?: boolean
   seatNumber: string
   modules: TopModuleKey[]
   lines: UserLineBrief[]
   token?: string
 }
 
+export interface AdminTenantItem {
+  id: number
+  code: string
+  name: string
+  contactName: string
+  contactPhone: string
+  status: 'active' | 'suspended' | string
+  active: boolean
+  expired: boolean
+  maxUsers: number
+  maxConcurrency: number
+  expireAt: string | null
+  remark: string
+  userCount: number
+  activeUserCount: number
+  lineCount: number
+  createdAt: string | null
+  updatedAt: string | null
+}
+
 export interface AdminUserItem {
   id: number
+  tenantId: number
+  tenantName?: string
   username: string
   displayName: string
-  role: 'ADMIN' | 'EMPLOYEE'
+  role: UserRole
   enabled: boolean
   seatNumber: string
   mobile: string
@@ -36,6 +64,8 @@ export interface AdminUserItem {
 
 export interface AdminLineItem {
   id: number
+  tenantId: number
+  tenantName?: string
   name: string
   enabled: boolean
   mediaTransport: 'rtp' | 'hybrid' | 'ws'
@@ -58,6 +88,8 @@ export interface AdminLineItem {
   registered?: boolean
   sipError?: string
   localAddr?: string
+  /** SIP 服务器观测到的本机公网地址（NAT 排查用） */
+  publicAddr?: string
   registeredAt?: string
 }
 
@@ -212,10 +244,49 @@ export interface FlowBranch {
   checked: boolean
   locked?: boolean
   custom?: boolean
+  /** Only read on 肯定 / 否定 / 拒绝 branches; absent means the branch also answers to the system keywords */
+  useSysKeys?: boolean
   keys: string
   ask: string
   score: number
   targetNodeId: number | null
+}
+
+export type KeywordCategory = 'accept' | 'deny' | 'refuse'
+
+export interface SystemKeywordLibrary {
+  enabled: boolean
+  accept: string[]
+  deny: string[]
+  refuse: string[]
+}
+
+export interface SystemKeywordNote {
+  type: 'duplicate' | 'contained'
+  category: KeywordCategory
+  categoryLabel: string
+  word: string
+  other: KeywordCategory
+  otherLabel: string
+  otherWord: string
+  winner: KeywordCategory
+  winnerLabel: string
+  message: string
+}
+
+export interface SystemKeywordImpact {
+  scriptCount: number
+  inheritingBranches: number
+  detachedBranches: number
+}
+
+export interface SystemKeywordView extends SystemKeywordLibrary {
+  updatedBy: string
+  updatedAt: string | null
+  notes: SystemKeywordNote[]
+  impact: SystemKeywordImpact
+  defaults: Record<KeywordCategory, string[]>
+  runtimeSync?: Record<string, unknown>
 }
 
 export interface FlowNodeItem {

@@ -216,11 +216,11 @@
             <el-button
               v-else
               type="warning"
-              @click="stopMicRecord"
+              @click="stopMicRecord()"
             >
-              停止录音（{{ formatSec(recordingSec) }}）
+              停止录音（{{ formatSec(recordingSec) }} / {{ formatSec(MIC_RECORD_MAX_SEC) }}）
             </el-button>
-            <span v-if="isRecording" class="rec-live-dot">正在采集麦克风...</span>
+            <span v-if="isRecording" class="rec-live-dot">正在采集麦克风...（满 {{ MIC_RECORD_MAX_SEC }} 秒自动停止）</span>
           </div>
         </div>
 
@@ -799,6 +799,11 @@ function stopBatchTask() {
 
 // ==================== Record / Upload Dialog ====================
 
+// One script line is a few seconds of speech. Two minutes leaves room for a long introduction and keeps the
+// recording well inside the 8MB every layer of the upload path accepts (16kHz mono PCM is about 32KB per second).
+const MIC_RECORD_MAX_SEC = 120
+const MAX_AUDIO_BYTES = 8 * 1024 * 1024
+
 function openRecordDialog(row: AudioRow) {
   recordTarget.value = row
   recordMethod.value = 'mic'
@@ -834,6 +839,7 @@ async function startMicRecord() {
     recordingSec.value = 0
     recTimer = window.setInterval(() => {
       recordingSec.value++
+      if (recordingSec.value >= MIC_RECORD_MAX_SEC) void stopMicRecord(true)
     }, 1000)
   } catch (e) {
     inst.abort()
@@ -845,7 +851,8 @@ async function startMicRecord() {
   }
 }
 
-async function stopMicRecord() {
+/** `autoStop` is set when the length cap ended the recording rather than the button; the template calls with no argument, so it must not be passed the click event. */
+async function stopMicRecord(autoStop = false) {
   if (!recorder) return
   if (recTimer !== null) {
     clearInterval(recTimer)
@@ -860,11 +867,20 @@ async function stopMicRecord() {
       URL.revokeObjectURL(res.objectUrl)
       return
     }
+    // The same 8MB rule as an uploaded file: a recording past it could never be saved
+    if (res.blob.size > MAX_AUDIO_BYTES) {
+      URL.revokeObjectURL(res.objectUrl)
+      ElMessage.warning('录音文件超过 8MB，已放弃本次录音，请缩短录音时长后重试')
+      return
+    }
     pendingBase64.value = res.base64
     pendingFileName.value = 'mic_record.wav'
     pendingMime.value = 'audio/wav'
     pendingDurationMs.value = res.durationMs
     pendingPreviewUrl.value = res.objectUrl
+    if (autoStop) {
+      ElMessage.info(`录音已达 ${MIC_RECORD_MAX_SEC} 秒上限，已自动停止，可试听后保存`)
+    }
   } catch (e) {
     ElMessage.error((e as Error).message)
   }
@@ -875,7 +891,7 @@ async function onPickLocalFile(ev: Event) {
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
-  if (file.size > 8 * 1024 * 1024) {
+  if (file.size > MAX_AUDIO_BYTES) {
     ElMessage.warning('单条音频不能超过 8MB')
     return
   }

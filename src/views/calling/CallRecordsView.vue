@@ -34,20 +34,20 @@
     <!-- 筛选与明细 -->
     <div class="app-card list-card" v-loading="loading">
       <div class="filter-bar">
-        <el-input v-model="filters.q" placeholder="搜索号码、姓名、UUID 或备注..." clearable style="max-width: 240px" @keyup.enter="loadRecords" />
-        <el-select v-model="filters.grade" clearable placeholder="全部意向" style="width: 145px" @change="loadRecords">
+        <el-input v-model="filters.q" placeholder="搜索号码、姓名、UUID 或备注..." clearable style="max-width: 240px" @keyup.enter="onFilterChange" />
+        <el-select v-model="filters.grade" clearable placeholder="全部意向" style="width: 145px" @change="onFilterChange">
           <el-option value="A" label="A类(较强)" />
           <el-option value="B" label="B类(一般)" />
           <el-option value="C" label="C类(很少)" />
           <el-option value="D" label="D类(需筛选)" />
           <el-option value="E" label="E类(需再次跟进)" />
         </el-select>
-        <el-select v-model="filters.direction" clearable placeholder="全部方向" style="width: 120px" @change="loadRecords">
+        <el-select v-model="filters.direction" clearable placeholder="全部方向" style="width: 120px" @change="onFilterChange">
           <el-option value="outbound" label="AI 呼出" />
           <el-option value="inbound" label="呼入接待" />
         </el-select>
-        <el-checkbox v-model="filters.markedValid" @change="loadRecords">仅有效客户</el-checkbox>
-        <el-button class="mob-touch" @click="loadRecords">查询</el-button>
+        <el-checkbox v-model="filters.markedValid" @change="onFilterChange">仅有效客户</el-checkbox>
+        <el-button class="mob-touch" @click="onFilterChange">查询</el-button>
       </div>
 
       <el-table v-if="!appStore.isMobile" :data="records" stripe style="width: 100%" empty-text="暂无通话记录，可在「正在呼叫」发起外呼后回看">
@@ -105,6 +105,18 @@
         </div>
         <el-empty v-if="!records.length" description="暂无通话记录" />
       </div>
+
+      <div v-if="pagination.total > 0" class="pager-bar">
+        <el-pagination
+          v-model:current-page="pagination.page"
+          v-model:page-size="pagination.pageSize"
+          :total="pagination.total"
+          :page-sizes="[20, 50, 100, 200]"
+          :small="appStore.isMobile"
+          :layout="appStore.isMobile ? 'prev, pager, next' : 'total, sizes, prev, pager, next'"
+          @change="loadRecords"
+        />
+      </div>
     </div>
 
     <!-- 通话详情与 7 重防乱跳决策轨迹回放抽屉 -->
@@ -146,8 +158,41 @@
 
         <div v-if="detailRecord.remark" class="remark-box">坐席备注：{{ detailRecord.remark }}</div>
 
+        <div v-if="traceSummary.tracedTurns > 0" class="trace-overview-box">
+          <div class="trace-overview-head">
+            <span class="trace-overview-title">决策轨迹总览</span>
+            <el-radio-group v-model="traceFilter" size="small">
+              <el-radio-button value="all">全部 ({{ detailTurns.length }})</el-radio-button>
+              <el-radio-button value="alert">异常/守卫</el-radio-button>
+              <el-radio-button value="kb_llm">知识库/兜底</el-radio-button>
+            </el-radio-group>
+          </div>
+          <div class="trace-stat-chips tabular">
+            <el-tag size="small" type="info" effect="plain">追踪 {{ traceSummary.tracedTurns }} 轮</el-tag>
+            <el-tag v-if="traceSummary.droppedCount" size="small" type="danger" effect="light">拦截 {{ traceSummary.droppedCount }}</el-tag>
+            <el-tag v-if="traceSummary.guardCount" size="small" type="warning" effect="light">守卫 {{ traceSummary.guardCount }}</el-tag>
+            <el-tag v-if="traceSummary.kbCount" size="small" type="success" effect="light">知识库 {{ traceSummary.kbCount }}</el-tag>
+            <el-tag v-if="traceSummary.bgeCount" size="small" type="primary" effect="light">BGE {{ traceSummary.bgeCount }}</el-tag>
+            <el-tag v-if="traceSummary.llmCount" size="small" type="warning" effect="plain">大模型 {{ traceSummary.llmCount }}</el-tag>
+            <el-tag v-if="traceSummary.shieldCount" size="small" type="danger" effect="plain">天盾 {{ traceSummary.shieldCount }}</el-tag>
+          </div>
+          <div v-if="traceSummary.transitions.length" class="trace-timeline">
+            <div
+              v-for="item in traceSummary.transitions"
+              :key="item.turnId"
+              class="timeline-step"
+              :class="`tone-${item.tone}`"
+              :title="`Epoch #${item.epochNo} · ${item.matchedBy || 'DROP'}${item.matchedRule ? ' · ' + item.matchedRule : ''}`"
+            >
+              <span class="tl-epoch tabular">#{{ item.epochNo }}</span>
+              <span class="tl-node">{{ item.toNodeName || item.fromNodeName || '拦截' }}</span>
+              <span class="tl-badge">{{ item.label }}</span>
+            </div>
+          </div>
+        </div>
+
         <div class="transcript-list">
-          <div v-for="t in detailTurns" :key="t.id" class="turn-wrap" :class="t.role === 'customer' ? 'left' : 'right'">
+          <div v-for="t in filteredDetailTurns" :key="t.id" class="turn-wrap" :class="t.role === 'customer' ? 'left' : 'right'">
             <div class="turn-head">
               <span>{{ roleLabel(t.role) }}{{ t.nodeName ? ` · ${t.nodeName}` : '' }}</span>
               <span class="tabular">Epoch #{{ t.epochNo }}</span>
@@ -155,17 +200,59 @@
             <div class="t-bubble" :class="t.role">
               {{ t.text }}
             </div>
-            <div v-if="t.decisionTrace && Object.keys(t.decisionTrace).length" class="trace-pill">
-              <span v-if="t.decisionTrace.matchedBy">命中：<strong>{{ t.decisionTrace.matchedBy }}</strong></span>
-              <span v-if="t.decisionTrace.matchedRule">规则：{{ t.decisionTrace.matchedRule }}</span>
-              <span v-if="t.decisionTrace.toNodeName">→ {{ t.decisionTrace.toNodeName }}</span>
-              <span v-if="Array.isArray(t.decisionTrace.guardsTriggered) && t.decisionTrace.guardsTriggered.length" class="guard-tag">
-                守卫：{{ (t.decisionTrace.guardsTriggered as string[]).join(', ') }}
-              </span>
-              <span v-if="t.decisionTrace.dropReason" class="guard-tag">拦截：{{ t.decisionTrace.dropReason }}</span>
+            <div v-if="hasDecisionTrace(t.decisionTrace)" class="trace-card" :class="{ 'is-dropped': t.decisionTrace.dropped }">
+              <div class="trace-card-row">
+                <el-tag
+                  v-if="t.decisionTrace.matchedBy"
+                  size="small"
+                  :type="matchedByMeta(String(t.decisionTrace.matchedBy)).tone"
+                  effect="light"
+                  :title="String(t.decisionTrace.matchedBy)"
+                >
+                  {{ matchedByMeta(String(t.decisionTrace.matchedBy)).label }}
+                </el-tag>
+                <el-tag
+                  v-if="t.decisionTrace.dropReason"
+                  size="small"
+                  type="danger"
+                  effect="dark"
+                  :title="String(t.decisionTrace.dropReason)"
+                >
+                  拦截：{{ dropReasonLabel(String(t.decisionTrace.dropReason)) }}
+                </el-tag>
+                <span v-if="t.decisionTrace.matchedRule" class="trace-rule">{{ t.decisionTrace.matchedRule }}</span>
+                <span v-if="t.decisionTrace.fromNodeName || t.decisionTrace.toNodeName" class="trace-path">
+                  {{ t.decisionTrace.fromNodeName || '起点' }} → <strong>{{ t.decisionTrace.toNodeName || '原地' }}</strong>
+                </span>
+                <span
+                  v-if="t.decisionTrace.mainResumeNodeId != null && t.decisionTrace.mainResumeNodeId !== t.decisionTrace.toNodeId"
+                  class="trace-anchor tabular"
+                >
+                  主流程锚点 #{{ t.decisionTrace.mainResumeNodeId }}
+                </span>
+                <el-button link type="info" size="small" class="trace-raw-btn" @click="toggleRawTrace(t.id)">
+                  {{ expandedTraceIds.has(t.id) ? '收起 JSON' : 'JSON' }}
+                </el-button>
+              </div>
+              <div v-if="getGuardList(t.decisionTrace).length" class="trace-guards">
+                <el-tag
+                  v-for="g in getGuardList(t.decisionTrace)"
+                  :key="g"
+                  size="small"
+                  type="warning"
+                  effect="plain"
+                  :title="g"
+                >
+                  {{ guardLabel(g) }}
+                </el-tag>
+              </div>
+              <pre v-if="expandedTraceIds.has(t.id)" class="trace-raw-json">{{ JSON.stringify(t.decisionTrace, null, 2) }}</pre>
             </div>
           </div>
-          <el-empty v-if="!detailTurns.length && !detailLoading" description="本次呼叫未接通或无对话轮次记录" />
+          <el-empty
+            v-if="!filteredDetailTurns.length && !detailLoading"
+            :description="detailTurns.length ? '当前筛选条件下无匹配轮次' : '本次呼叫未接通或无对话轮次记录'"
+          />
         </div>
       </div>
     </el-drawer>
@@ -179,6 +266,16 @@ import { ElMessage } from 'element-plus'
 import { callRecordApi, crmApi, type CallRecordSummary, type CallRecordTurn } from '@/api/crm'
 import { useAppStore } from '@/stores/app'
 import InfoTip from '@/components/InfoTip.vue'
+import {
+  dropReasonLabel,
+  getGuardList,
+  guardLabel,
+  hasDecisionTrace,
+  isAlertTrace,
+  isKbOrFallbackTrace,
+  matchedByMeta,
+  summarizeDecisionTraces,
+} from '@/utils/decisionTrace'
 
 const route = useRoute()
 const appStore = useAppStore()
@@ -207,22 +304,65 @@ const filters = reactive({
 const detailRecord = ref<CallRecordSummary | null>(null)
 const detailTurns = ref<CallRecordTurn[]>([])
 const detailAudioUrl = ref('')
+const traceFilter = ref<'all' | 'alert' | 'kb_llm'>('all')
+const expandedTraceIds = ref<Set<number>>(new Set())
+
+const traceSummary = computed(() => summarizeDecisionTraces(detailTurns.value))
+
+const filteredDetailTurns = computed(() => {
+  if (traceFilter.value === 'all') return detailTurns.value
+  return detailTurns.value.filter(t => {
+    if (!hasDecisionTrace(t.decisionTrace)) return false
+    return traceFilter.value === 'alert'
+      ? isAlertTrace(t.decisionTrace)
+      : isKbOrFallbackTrace(t.decisionTrace)
+  })
+})
+
+function toggleRawTrace(turnId: number) {
+  const next = new Set(expandedTraceIds.value)
+  if (next.has(turnId)) next.delete(turnId)
+  else next.add(turnId)
+  expandedTraceIds.value = next
+}
+
+const pagination = reactive({
+  page: 1,
+  pageSize: 50,
+  total: 0
+})
+
+let loadSeq = 0
+
+function onFilterChange() {
+  pagination.page = 1
+  void loadRecords()
+}
 
 async function loadRecords() {
+  const seq = ++loadSeq
   loading.value = true
   try {
     const res = await callRecordApi.list({
       q: filters.q,
       grade: filters.grade,
       direction: filters.direction,
-      markedValid: filters.markedValid
+      markedValid: filters.markedValid,
+      page: pagination.page,
+      pageSize: pagination.pageSize
     })
+    if (seq !== loadSeq) return
     records.value = res.records || []
     Object.assign(summary, res.summary)
+    pagination.total = res.total ?? res.summary?.total ?? records.value.length
   } catch (e: unknown) {
-    ElMessage.error(e instanceof Error ? e.message : '加载通话记录失败')
+    if (seq === loadSeq) {
+      ElMessage.error(e instanceof Error ? e.message : '加载通话记录失败')
+    }
   } finally {
-    loading.value = false
+    if (seq === loadSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -230,6 +370,8 @@ async function openDetail(callUuid: string) {
   detailRecord.value = null
   detailTurns.value = []
   detailAudioUrl.value = ''
+  traceFilter.value = 'all'
+  expandedTraceIds.value = new Set()
   drawerOpen.value = true
   detailLoading.value = true
   try {
@@ -388,19 +530,110 @@ onMounted(loadRecords)
   background: var(--app-primary);
   color: #fff;
 }
-.trace-pill {
+.trace-overview-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--app-surface-subtle);
+  border: 1px solid var(--app-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.trace-overview-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.trace-overview-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--app-text);
+}
+.trace-stat-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.trace-timeline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--app-border);
+}
+.timeline-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface);
+  color: var(--app-text-secondary);
+}
+.timeline-step.tone-success { border-color: var(--el-color-success-light-5); color: var(--el-color-success-dark-2); }
+.timeline-step.tone-primary { border-color: var(--el-color-primary-light-5); color: var(--el-color-primary-dark-2); }
+.timeline-step.tone-warning { border-color: var(--el-color-warning-light-5); color: var(--el-color-warning-dark-2); }
+.timeline-step.tone-danger { border-color: var(--el-color-danger-light-5); color: var(--el-color-danger-dark-2); }
+.tl-epoch { font-weight: 600; opacity: 0.75; }
+.tl-node { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl-badge { opacity: 0.8; font-size: 10px; }
+.trace-card {
   font-size: 11px;
   color: var(--app-text-secondary);
   background: var(--app-surface-subtle);
   border: 1px solid var(--app-border);
-  border-radius: 6px;
-  padding: 3px 8px;
+  border-radius: 8px;
+  padding: 5px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: 100%;
+}
+.trace-card.is-dropped {
+  border-color: var(--el-color-danger-light-5);
+  background: var(--el-color-danger-light-9);
+}
+.trace-card-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  align-items: center;
+  gap: 6px;
 }
-.guard-tag { color: var(--app-warning); font-weight: 600; }
+.trace-rule { color: var(--app-text); }
+.trace-path { color: var(--app-text-secondary); }
+.trace-anchor {
+  color: var(--app-primary);
+  font-size: 11px;
+}
+.trace-raw-btn { margin-left: auto; padding: 0 2px; font-size: 11px; }
+.trace-guards { display: flex; flex-wrap: wrap; gap: 4px; }
+.trace-raw-json {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-x: auto;
+  max-height: 220px;
+  text-align: left;
+}
 .mobile-list { display: flex; flex-direction: column; gap: 10px; }
+.pager-bar {
+  margin-top: 14px;
+  display: flex;
+  justify-content: flex-end;
+}
+@media (max-width: 767px) {
+  .pager-bar {
+    justify-content: center;
+  }
+}
 .mobile-item {
   border: 1px solid var(--app-border);
   border-radius: 8px;

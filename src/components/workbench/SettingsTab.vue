@@ -131,23 +131,10 @@
       <template v-else>
         <div class="learn-head">
           <h3 style="margin: 0">待学习客户问句</h3>
-          <InfoTip text="自动沉淀通话中未命中主流程及知识库的高频客户问法，可一键归类至知识库。" />
+          <el-tag type="info" size="small">即将上线</el-tag>
+          <InfoTip text="自动沉淀通话中未命中主流程及知识库的高频客户问法，后续接入聚类学习服务后可一键归类至知识库。" />
         </div>
-        <el-table :data="learnItems" stripe style="width: 100%">
-          <el-table-column prop="text" label="待学习问句" min-width="240" />
-          <el-table-column prop="source" label="来源任务" width="180" />
-          <el-table-column prop="time" label="记录时间" width="150" />
-          <el-table-column label="状态" width="90">
-            <template #default><el-tag type="warning" size="small">待学习</el-tag></template>
-          </el-table-column>
-          <el-table-column label="操作" width="120">
-            <template #default="{ row }">
-              <el-button size="small" type="primary" plain @click="ElMessage.success(`「${row.text}」已转入知识库草稿`)">
-                加入知识库
-              </el-button>
-            </template>
-          </el-table-column>
-        </el-table>
+        <el-empty description="自动问题聚类学习功能暂未接入后端服务" />
       </template>
     </div>
   </div>
@@ -167,11 +154,6 @@ const newHotword = ref('')
 
 const script = computed(() => aiStore.getScriptById(props.scriptId))
 const S = computed(() => aiStore.scriptSettings)
-
-const learnItems = [
-  { text: '你们这个强基计划和综合评价有什么区别', source: '华东高三春季升学邀约', time: '2026-12-14 16:40' },
-  { text: '艺考生文化课冲刺班什么时候开课', source: '华东高三春季升学邀约', time: '2026-12-14 15:18' }
-]
 
 function onCacheAccelChange(val: string | number | boolean) {
   S.value.cacheAccel = val ? 'on' : 'off'

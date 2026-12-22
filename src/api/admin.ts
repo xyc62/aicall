@@ -1,14 +1,17 @@
 import { apiRequest } from './http'
 import type {
   AdminLineItem,
+  AdminTenantItem,
   AdminUserItem,
   AuditLogItem,
   AuthUserProfile,
   BlacklistEntryItem,
   ConfigSectionView,
+  KeywordCategory,
   MonitorOverview,
   ShieldCategoryApi,
   ShieldConfigApi,
+  SystemKeywordView,
   VoiceProfileItem
 } from '@/types/domain'
 
@@ -28,9 +31,21 @@ export const authApi = {
 }
 
 export const adminApi = {
+  // Tenants (SUPER_ADMIN)
+  listTenants() {
+    return apiRequest<AdminTenantItem[]>('/api/v1/admin/tenants')
+  },
+  createTenant(body: Record<string, unknown>) {
+    return apiRequest<AdminTenantItem>('/api/v1/admin/tenants', { method: 'POST', body })
+  },
+  updateTenant(id: number, body: Record<string, unknown>) {
+    return apiRequest<AdminTenantItem>(`/api/v1/admin/tenants/${id}`, { method: 'PUT', body })
+  },
+
   // Users
-  listUsers() {
-    return apiRequest<AdminUserItem[]>('/api/v1/admin/users')
+  listUsers(tenantId?: number | null) {
+    const q = tenantId ? `?tenantId=${tenantId}` : ''
+    return apiRequest<AdminUserItem[]>(`/api/v1/admin/users${q}`)
   },
   createUser(body: Record<string, unknown>) {
     return apiRequest<AdminUserItem>('/api/v1/admin/users', { method: 'POST', body })
@@ -49,8 +64,9 @@ export const adminApi = {
   },
 
   // Lines
-  listLines() {
-    return apiRequest<AdminLineItem[]>('/api/v1/admin/lines')
+  listLines(tenantId?: number | null) {
+    const q = tenantId ? `?tenantId=${tenantId}` : ''
+    return apiRequest<AdminLineItem[]>(`/api/v1/admin/lines${q}`)
   },
   createLine(body: Record<string, unknown>) {
     return apiRequest<AdminLineItem>('/api/v1/admin/lines', { method: 'POST', body })
@@ -107,6 +123,17 @@ export const adminApi = {
         activeCallId: string
       }>
     }>('/api/v1/admin/cti/status')
+  },
+
+  // System keywords
+  getDialogueKeywords() {
+    return apiRequest<SystemKeywordView>('/api/v1/admin/dialogue-keywords')
+  },
+  updateDialogueKeywords(library: { enabled: boolean } & Record<KeywordCategory, string[]>) {
+    return apiRequest<SystemKeywordView>('/api/v1/admin/dialogue-keywords', {
+      method: 'PUT',
+      body: library
+    })
   },
 
   // Voices

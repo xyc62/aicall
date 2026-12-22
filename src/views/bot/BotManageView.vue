@@ -25,6 +25,7 @@
           ]"
           @change="onViewModeChange"
         />
+        <el-button size="small" @click="openImportDialog">上传话术</el-button>
         <el-button type="primary" size="small" @click="createScript">+ 新建话术</el-button>
       </div>
     </div>
@@ -68,7 +69,7 @@
         <InfoTip text="双击任意话术卡片（或点“配置话术”）在当前页签打开话术配置工作台；启用中话术默认锁定防误关。" />
       </div>
       <div class="header-ops">
-        <el-button @click="ElMessage.info('支持导入 .bot / .json 话术包')">上传话术</el-button>
+        <el-button @click="openImportDialog">上传话术</el-button>
         <el-button type="primary" @click="createScript">+ 新建话术</el-button>
       </div>
     </div>
@@ -188,7 +189,7 @@
                 <el-button text circle size="small" title="重载生效" @click="reloadItem(s)">
                   <el-icon><Refresh /></el-icon>
                 </el-button>
-                <el-button text circle size="small" title="下载导出" @click="ElMessage.success(`正在导出 ${s.name}`)">
+                <el-button text circle size="small" title="下载导出" :loading="exportingId === s.id" @click="exportItem(s)">
                   <el-icon><Download /></el-icon>
                 </el-button>
                 <el-button text circle size="small" title="发布" @click="publishItem(s)">
@@ -204,13 +205,83 @@
       </div>
     </div>
   </div>
+
+  <!-- 上传导入话术包弹窗 -->
+  <el-dialog v-model="importVisible" title="上传导入话术包" width="min(540px, 94vw)" destroy-on-close>
+    <div class="import-dialog-body">
+      <el-upload
+        drag
+        :auto-upload="false"
+        :limit="1"
+        :show-file-list="false"
+        accept=".json,.bot"
+        :on-change="handleImportFileChange"
+        :on-exceed="handleImportExceed"
+      >
+        <el-icon class="import-upload-icon"><UploadFilled /></el-icon>
+        <div class="el-upload__text">
+          将 <code>.bot.json</code> / <code>.json</code> / <code>.bot</code> 话术包拖到此处，或 <em>点击选择文件</em>
+        </div>
+        <template #tip>
+          <div class="el-upload__tip">
+            支持通过本平台导出的完整话术包（含主流程、多轮会话、知识库、话后处理与话术设置），单文件不超过 5MB。
+          </div>
+        </template>
+      </el-upload>
+
+      <div v-if="importError" class="import-alert error">{{ importError }}</div>
+
+      <div v-if="importPreview" class="import-preview-card">
+        <div class="import-preview-head">
+          <strong>已解析：{{ importFileName }}</strong>
+          <el-tag size="small" type="success">校验通过</el-tag>
+        </div>
+        <div class="import-preview-stats tabular">
+          <span>流程：{{ importPreview.flowCount }} 个</span>
+          <span>节点：{{ importPreview.nodeCount }} 个</span>
+          <span>知识库：{{ importPreview.kbCount }} 条</span>
+          <span>话后规则：{{ importPreview.ruleCount }} 条</span>
+        </div>
+        <div v-if="importPreview.exportedAt" class="import-preview-sub">
+          原话术：{{ importPreview.originName }} · 导出时间：{{ importPreview.exportedAt }}
+        </div>
+      </div>
+
+      <el-form v-if="importPreview" label-position="top" class="import-form">
+        <el-form-item label="导入后话术名称" required>
+          <el-input v-model="importForm.name" maxlength="128" placeholder="请输入话术名称" />
+        </el-form-item>
+        <div class="import-grid-2">
+          <el-form-item label="目标分组">
+            <el-select v-model="importForm.groupId" style="width: 100%">
+              <el-option :value="0" label="默认未分组" />
+              <el-option v-for="g in aiStore.botGroups" :key="g.id" :label="g.name" :value="g.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="话术类型">
+            <el-select v-model="importForm.category" style="width: 100%">
+              <el-option value="pro" label="专业版话术" />
+              <el-option value="normal" label="普通话术" />
+              <el-option value="llm" label="大模型话术" />
+            </el-select>
+          </el-form-item>
+        </div>
+      </el-form>
+    </div>
+    <template #footer>
+      <el-button @click="importVisible = false">取消</el-button>
+      <el-button type="primary" :disabled="!importPackage" :loading="importing" @click="submitImport">
+        确认导入
+      </el-button>
+    </template>
+  </el-dialog>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Delete, Download, Promotion, Refresh } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
+import { Delete, Download, Promotion, Refresh, UploadFilled } from '@element-plus/icons-vue'
 import { INDUSTRIES } from '@/data/seed'
 import { useAiCallStore } from '@/stores/aicall'
 import InfoTip from '@/components/InfoTip.vue'
@@ -227,6 +298,26 @@ const category = ref<'all' | ScriptCategory>('all')
 const search = ref('')
 const industry = ref('')
 const splitScriptId = ref<number>(aiStore.scripts[0]?.id || 1)
+const exportingId = ref<number | null>(null)
+
+const importVisible = ref(false)
+const importing = ref(false)
+const importFileName = ref('')
+const importError = ref('')
+const importPackage = ref<Record<string, unknown> | null>(null)
+const importPreview = ref<{
+  originName: string
+  flowCount: number
+  nodeCount: number
+  kbCount: number
+  ruleCount: number
+  exportedAt: string
+} | null>(null)
+const importForm = reactive({
+  name: '',
+  groupId: 0,
+  category: 'pro' as ScriptCategory
+})
 
 onMounted(async () => {
   try {
@@ -379,6 +470,134 @@ async function publishItem(s: ScriptItem) {
     }
   } catch (e: unknown) {
     ElMessage.error(e instanceof Error ? e.message : '发布失败')
+  }
+}
+
+async function exportItem(s: ScriptItem) {
+  if (exportingId.value !== null) return
+  exportingId.value = s.id
+  try {
+    const fileName = await aiStore.exportScript(s.id)
+    ElMessage.success(`已导出话术包：${fileName}`)
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : '导出话术失败')
+  } finally {
+    exportingId.value = null
+  }
+}
+
+function openImportDialog() {
+  importFileName.value = ''
+  importError.value = ''
+  importPackage.value = null
+  importPreview.value = null
+  importForm.name = ''
+  importForm.groupId = groupId.value === 'all' ? aiStore.botGroups[0]?.id || 0 : groupId.value
+  importForm.category = category.value === 'all' ? 'pro' : category.value
+  importVisible.value = true
+}
+
+function handleImportExceed(files: File[]) {
+  const file = files[0]
+  if (file) void parseImportFile(file)
+}
+
+function handleImportFileChange(uploadFile: UploadFile) {
+  if (uploadFile.raw) {
+    void parseImportFile(uploadFile.raw)
+  }
+}
+
+async function parseImportFile(file: File) {
+  importError.value = ''
+  importPackage.value = null
+  importPreview.value = null
+  importFileName.value = file.name
+
+  if (file.size > 5 * 1024 * 1024) {
+    importError.value = '话术包文件不能超过 5MB'
+    return
+  }
+  try {
+    const text = await file.text()
+    const parsed = JSON.parse(text) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      importError.value = '文件内容必须是 JSON 对象'
+      return
+    }
+    const flowsObj = parsed.flows as Record<string, unknown> | undefined
+    const kbItemsArr = Array.isArray(parsed.kbItems) ? parsed.kbItems : []
+    const rulesArr = Array.isArray(parsed.afterCallRules) ? parsed.afterCallRules : []
+    if ((!flowsObj || typeof flowsObj !== 'object') && kbItemsArr.length === 0) {
+      importError.value = '无效的话术包：未找到 flows（流程）或 kbItems（知识库）字段'
+      return
+    }
+
+    let flowCount = 0
+    let nodeCount = 0
+    if (flowsObj && typeof flowsObj === 'object') {
+      for (const key of ['10', '20']) {
+        const list = flowsObj[key]
+        if (Array.isArray(list)) {
+          flowCount += list.length
+          for (const f of list) {
+            if (f && typeof f === 'object' && Array.isArray((f as Record<string, unknown>).nodes)) {
+              nodeCount += ((f as Record<string, unknown>).nodes as unknown[]).length
+            }
+          }
+        }
+      }
+    }
+
+    const scriptMeta = (parsed.script && typeof parsed.script === 'object'
+      ? parsed.script
+      : {}) as Record<string, unknown>
+    const originName = String(scriptMeta.name || file.name.replace(/\.(bot\.json|json|bot)$/i, '') || '导入话术').trim()
+    const existingNames = new Set(aiStore.scripts.map(s => s.name))
+    const suggestedName = existingNames.has(originName) ? `${originName}（导入）` : originName
+    const rawCat = String(scriptMeta.category || '')
+    const parsedCat: ScriptCategory = rawCat === 'pro' || rawCat === 'normal' || rawCat === 'llm' ? rawCat : 'pro'
+
+    importPackage.value = parsed
+    importPreview.value = {
+      originName,
+      flowCount,
+      nodeCount,
+      kbCount: kbItemsArr.length,
+      ruleCount: rulesArr.length,
+      exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : ''
+    }
+    importForm.name = suggestedName
+    importForm.category = parsedCat
+  } catch {
+    importError.value = '无法解析文件，请确认选择的是有效的 .bot.json / .json / .bot 话术包'
+  }
+}
+
+async function submitImport() {
+  if (!importPackage.value) return
+  const cleanName = importForm.name.trim()
+  if (!cleanName) {
+    ElMessage.warning('请输入导入后的话术名称')
+    return
+  }
+  importing.value = true
+  try {
+    const res = await aiStore.importScript({
+      name: cleanName,
+      groupId: importForm.groupId,
+      category: importForm.category,
+      packageData: importPackage.value
+    })
+    splitScriptId.value = res.script.id
+    importVisible.value = false
+    ElMessage.success(
+      `话术「${res.script.name}」导入成功（${res.importedFlowCount} 流程 / ${res.importedNodeCount} 节点 / ${res.importedKbCount} 知识库）`
+    )
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : '导入话术失败')
+  } finally {
+    importing.value = false
   }
 }
 
@@ -602,6 +821,59 @@ async function deleteItem(s: ScriptItem) {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+.import-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.import-upload-icon {
+  font-size: 38px;
+  color: var(--app-primary);
+  margin-bottom: 6px;
+}
+.import-alert.error {
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  color: #dc2626;
+  font-size: 13px;
+}
+.import-preview-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--app-surface-subtle);
+  border: 1px solid var(--app-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.import-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.import-preview-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--app-text-secondary);
+}
+.import-preview-sub {
+  font-size: 12px;
+  color: var(--app-text-muted);
+}
+.import-form {
+  margin-top: 4px;
+}
+.import-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
 }
 
 @media (max-width: 960px) {

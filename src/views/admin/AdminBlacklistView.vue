@@ -25,7 +25,7 @@
     </div>
 
     <div class="app-card table-card">
-      <el-table v-if="!appStore.isMobile" :data="rows" v-loading="loading" stripe style="width: 100%">
+      <el-table v-if="!appStore.isMobile" :data="rows" v-loading="loading" stripe style="width: 100%" empty-text="暂无黑名单记录">
         <el-table-column prop="phone" label="号码" min-width="140" class-name="tabular" />
         <el-table-column label="范围" width="120">
           <template #default="{ row }">
@@ -50,7 +50,14 @@
         </el-table-column>
         <el-table-column v-if="appStore.isAdmin" label="操作" width="84" align="center">
           <template #default="{ row }">
-            <el-button link type="danger" size="small" @click="removeRow(row)">移出</el-button>
+            <el-button
+              v-if="appStore.isSuperAdmin || !row.isGlobal"
+              link
+              type="danger"
+              size="small"
+              @click="removeRow(row)"
+            >移出</el-button>
+            <span v-else class="muted">只读</span>
           </template>
         </el-table-column>
       </el-table>
@@ -66,7 +73,7 @@
             <span>到期：{{ row.expireAt ? fmtTime(row.expireAt) : '永久' }}</span>
           </div>
           <div class="m-reason">{{ row.reason || '-' }}</div>
-          <div v-if="appStore.isAdmin" class="m-actions">
+          <div v-if="appStore.isAdmin && (appStore.isSuperAdmin || !row.isGlobal)" class="m-actions">
             <el-button class="touch-btn" type="danger" plain @click="removeRow(row)">移出黑名单</el-button>
           </div>
         </div>
@@ -81,7 +88,7 @@
           <el-input v-model="addForm.phones" type="textarea" :rows="4" placeholder="13800138000&#10;13900139000" />
         </el-form-item>
         <div class="form-grid-2">
-          <el-form-item label="写入全局黑名单池">
+          <el-form-item v-if="appStore.isSuperAdmin" label="写入全局黑名单池">
             <el-switch v-model="addForm.isGlobal" />
           </el-form-item>
           <el-form-item label="有效天数（0 为永久）">
@@ -145,7 +152,7 @@ async function loadList() {
 }
 
 function openAdd() {
-  Object.assign(addForm, { phones: '', reason: '管理员手动加黑', isGlobal: true, validDays: 0 })
+  Object.assign(addForm, { phones: '', reason: '管理员手动加黑', isGlobal: appStore.isSuperAdmin, validDays: 0 })
   addDialog.value = true
 }
 
@@ -204,5 +211,6 @@ onMounted(loadList)
 .m-reason { font-size: 13px; }
 .m-actions { display: flex; justify-content: flex-end; }
 .touch-btn { min-height: 36px; padding: 6px 12px; }
+.muted { color: var(--app-text-muted); font-size: 12px; }
 @media (max-width: 767px) { .form-grid-2 { grid-template-columns: 1fr; } }
 </style>

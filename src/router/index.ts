@@ -34,14 +34,16 @@ const routes: RouteRecordRaw[] = [
       { path: '/crm/sea', name: 'sea', component: () => import('@/views/crm/CrmSeaView.vue'), meta: { title: '客户公海', module: 'crm' } },
       { path: '/crm/workremain', name: 'workremain', component: () => import('@/views/crm/CrmReminderView.vue'), meta: { title: '工作提醒', module: 'crm' } },
       { path: '/crm/dialrecord', name: 'crmdial', component: () => import('@/views/calling/CallRecordsView.vue'), meta: { title: '客户通话记录', module: 'crm' } },
-      // Admin 系统管理（7 个页面，仅 ADMIN 可达）
+      // Admin 系统管理（区分平台超管与企业管理员）
+      { path: '/admin/tenants', name: 'admin-tenants', component: () => import('@/views/admin/AdminTenantsView.vue'), meta: { title: '企业租户管理', module: 'admin', requireSuperAdmin: true } },
       { path: '/admin/users', name: 'admin-users', component: () => import('@/views/admin/AdminUsersView.vue'), meta: { title: '账号与权限', module: 'admin', requireAdmin: true } },
       { path: '/admin/lines', name: 'admin-lines', component: () => import('@/views/admin/AdminLinesView.vue'), meta: { title: 'SIP/WS线路', module: 'admin', requireAdmin: true } },
-      { path: '/admin/engines', name: 'admin-engines', component: () => import('@/views/admin/AdminEnginesView.vue'), meta: { title: 'AI引擎配置', module: 'admin', requireAdmin: true } },
-      { path: '/admin/shield', name: 'admin-shield', component: () => import('@/views/admin/AdminShieldView.vue'), meta: { title: '天盾拦截配置', module: 'admin', requireAdmin: true } },
+      { path: '/admin/engines', name: 'admin-engines', component: () => import('@/views/admin/AdminEnginesView.vue'), meta: { title: 'AI引擎配置', module: 'admin', requireSuperAdmin: true } },
+      { path: '/admin/keywords', name: 'admin-keywords', component: () => import('@/views/admin/AdminKeywordsView.vue'), meta: { title: '系统关键词', module: 'admin', requireSuperAdmin: true } },
+      { path: '/admin/shield', name: 'admin-shield', component: () => import('@/views/admin/AdminShieldView.vue'), meta: { title: '天盾拦截配置', module: 'admin', requireSuperAdmin: true } },
       { path: '/admin/blacklist', name: 'admin-blacklist', component: () => import('@/views/admin/AdminBlacklistView.vue'), meta: { title: '通话黑名单', module: 'admin', requireAdmin: true } },
       { path: '/admin/voices', name: 'admin-voices', component: () => import('@/views/admin/AdminVoicesView.vue'), meta: { title: '音色克隆审核', module: 'admin', requireAdmin: true } },
-      { path: '/admin/monitor', name: 'admin-monitor', component: () => import('@/views/admin/AdminMonitorView.vue'), meta: { title: '系统监控与审计', module: 'admin', requireAdmin: true } }
+      { path: '/admin/monitor', name: 'admin-monitor', component: () => import('@/views/admin/AdminMonitorView.vue'), meta: { title: '系统监控与审计', module: 'admin', requireSuperAdmin: true } }
     ]
   },
   { path: '/:pathMatch(.*)*', redirect: '/bot/botview' }
@@ -87,8 +89,13 @@ router.beforeEach(async to => {
     return '/bot/botview'
   }
 
+  if (to.meta.requireSuperAdmin && !appStore.isSuperAdmin) {
+    ElMessage.warning('需要平台超级管理员权限才能访问该页面')
+    return appStore.isAdmin ? { path: '/admin/users' } : { path: '/bot/botview' }
+  }
+
   if (to.meta.requireAdmin && !appStore.isAdmin) {
-    ElMessage.warning('需要系统管理员权限才能访问该页面')
+    ElMessage.warning('需要管理员权限才能访问该页面')
     return '/bot/botview'
   }
 

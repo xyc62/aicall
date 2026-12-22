@@ -20,7 +20,7 @@
           发起实时外呼
         </el-button>
         <el-tag :type="ov.sipOnline ? 'primary' : 'warning'" size="small" effect="plain" class="desktop-only">
-          {{ ov.sipOnline ? `线路在线 · ${ov.sipExt}` : '无线路在线' }}
+          {{ ov.sipOnline ? `线路在线 · ${ov.sipExt}` : '无实线在线' }}
         </el-tag>
 
         <el-select v-model="roundFilter" size="small" style="width: 128px">
@@ -96,7 +96,10 @@
               <div class="wx-item-body">
                 <div class="wx-item-top">
                   <strong class="truncate">{{ c.username }} <span class="tabular phone-sub">{{ c.phone }}</span></strong>
-                  <span class="tabular time-sub">{{ formatSec(c.durationSec) }}</span>
+                  <span class="wx-item-meta">
+                    <span class="tabular round-sub" :title="`客户发言 ${c.talkCount} 轮`">{{ c.talkCount }} 轮</span>
+                    <span class="tabular time-sub">{{ formatSec(c.durationSec) }}</span>
+                  </span>
                 </div>
                 <div class="wx-preview truncate">{{ getLastText(c) }}</div>
                 <div class="wx-tags">
@@ -123,6 +126,9 @@
                 <strong>{{ activeCall.username }}</strong>
                 <span class="tabular phone-sub">{{ activeCall.phone }}</span>
                 <el-tag :type="sessionTag(activeCall).type" size="small">{{ sessionTag(activeCall).label }}</el-tag>
+                <el-tag :type="dialModeTagType(activeCall.dialMode)" size="small" effect="plain">
+                  {{ dialModeLabel(activeCall.dialMode) }}
+                </el-tag>
                 <el-tag v-if="activeCall.markedValid" type="success" size="small">有效客户</el-tag>
               </div>
               <div class="wx-head-sub">{{ activeCall.companyName }} · {{ activeCall.scriptName }} · Epoch #{{ activeCall.turnEpoch }}</div>
@@ -132,7 +138,7 @@
           <div class="wx-head-right">
             <el-tag type="info" class="tabular">时长 {{ formatSec(activeCall.durationSec) }}</el-tag>
             <el-button
-              v-if="activeCall.intention === 2"
+              v-if="activeCall.intention === 2 && isSimCall(activeCall)"
               size="small"
               type="primary"
               plain
@@ -200,7 +206,7 @@
             <el-button class="mob-touch" type="primary" size="small" :loading="sendingAgent" @click="sendAgentReply">发送人工回复</el-button>
           </div>
 
-          <div v-else-if="activeCall.intention === 2" class="wx-input-row">
+          <div v-else-if="activeCall.intention === 2 && isSimCall(activeCall)" class="wx-input-row">
             <el-input
               v-model="simCustomerText"
               placeholder="输入模拟客户语句（留空点右侧按钮按预设推进）..."
@@ -271,15 +277,29 @@
     </div>
 
     <!-- 发起实时外呼弹窗 -->
-    <el-dialog v-model="quickDialOpen" title="发起实时外呼验证" width="min(460px, 94vw)" destroy-on-close>
+    <el-dialog v-model="quickDialOpen" title="发起实时外呼" width="min(460px, 94vw)" destroy-on-close>
       <el-form label-position="top">
+        <el-form-item label="外呼线路" required>
+          <el-select v-model="quickForm.lineId" style="width: 100%" @change="onQuickLineChange">
+            <el-option :value="NO_LINE_ID" :label="`不绑定线路（${dialModeLabel('sim')}）`" />
+            <el-option
+              v-for="l in quickDialLines"
+              :key="l.id"
+              :value="l.id"
+              :label="`${l.name}（${dialModeLabel(l.dialMode)}）`"
+            />
+          </el-select>
+        </el-form-item>
         <el-form-item label="目标号码（自动校验通话黑名单）" required>
-          <el-input v-model="quickForm.phone" placeholder="如 13800138666" />
+          <el-input
+            v-model="quickForm.phone"
+            :placeholder="quickDialIsReal ? '请输入真实被叫号码' : '如 13800138666'"
+          />
         </el-form-item>
         <el-form-item label="客户姓名">
           <el-input v-model="quickForm.customerName" placeholder="如 周先生" />
         </el-form-item>
-        <el-form-item label="自动模拟客户连续应答">
+        <el-form-item v-if="!quickDialIsReal" label="自动模拟客户连续应答">
           <el-switch v-model="quickForm.autoCustomer" active-text="接通后自动多轮对话" />
         </el-form-item>
       </el-form>
@@ -320,7 +340,8 @@ const ov = ref<LiveCallsOverview>({
   taskNum: 0,
   sipOnline: true,
   sipExt: '8001',
-  wsClients: 0
+  wsClients: 0,
+  lines: []
 })
 const calls = ref<LiveCallView[]>([])
 const roundFilter = ref(0)
@@ -333,12 +354,17 @@ const simCustomerText = ref('')
 const remarkDraft = ref('')
 const msgScrollRef = ref<HTMLElement | null>(null)
 
+// Sentinel for「不绑定线路」in the quick-dial dialog; the backend treats any id <= 0 the same way
+const NO_LINE_ID = 0
 const quickForm = reactive({
+  lineId: NO_LINE_ID,
   phone: '13800138666',
   customerName: '王先生',
   companyName: '',
   autoCustomer: false
 })
+// The generated demo number currently sitting in the form, so switching to a real line can drop it
+let quickDemoPhone = ''
 
 let disconnectWs: (() => void) | null = null
 let tickTimer: ReturnType<typeof setInterval> | null = null
@@ -346,6 +372,10 @@ let snapshotDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let snapshotSeq = 0
 
 const talkingCount = computed(() => calls.value.filter(c => c.intention === 2).length)
+// An older control plane does not send overview.lines; fall back to the unbound simulated call there
+const quickDialLines = computed(() => ov.value.lines || [])
+const quickDialLine = computed(() => quickDialLines.value.find(l => l.id === quickForm.lineId) || null)
+const quickDialIsReal = computed(() => !!quickDialLine.value && quickDialLine.value.dialMode !== 'sim')
 
 const filteredCalls = computed(() => {
   const kw = search.value.trim().toLowerCase()
@@ -436,28 +466,75 @@ async function loadSnapshot(merge = false) {
   }
 }
 
+function randomDemoPhone(): string {
+  return '13800138' + String(Math.floor(100 + Math.random() * 899))
+}
+
+function isSimCall(c: LiveCallView): boolean {
+  return !c.dialMode || c.dialMode === 'sim'
+}
+
+function dialModeLabel(mode?: string): string {
+  if (mode === 'chitu_ws') return '赤兔实线'
+  if (mode === 'sip_rtp') return 'SIP 实线'
+  return '模拟联调'
+}
+
+function dialModeTagType(mode?: string): 'info' | 'warning' | 'success' {
+  if (mode === 'chitu_ws') return 'warning'
+  if (mode === 'sip_rtp') return 'success'
+  return 'info'
+}
+
 function openQuickDial() {
-  quickForm.phone = '13800138' + String(Math.floor(100 + Math.random() * 899))
+  // Prefer a real line when the tenant has one; otherwise fall back to the unbound simulated call
+  const defaultLine = quickDialLines.value.find(l => l.dialMode !== 'sim')
+  quickForm.lineId = defaultLine?.id ?? NO_LINE_ID
   quickForm.customerName = '王先生'
   quickForm.companyName = ''
   quickForm.autoCustomer = false
+  quickDemoPhone = randomDemoPhone()
+  // A real line reaches the PSTN, so never seed a made-up number behind the user's back
+  quickForm.phone = defaultLine ? '' : quickDemoPhone
   quickDialOpen.value = true
 }
 
+function onQuickLineChange() {
+  quickForm.autoCustomer = false
+  if (quickDialIsReal.value) {
+    // Only drop the number while it is still the generated demo value; keep whatever the user typed
+    if (quickForm.phone === quickDemoPhone) quickForm.phone = ''
+  } else if (!quickForm.phone.trim()) {
+    quickForm.phone = quickDemoPhone
+  }
+}
+
 async function submitQuickDial() {
+  const phone = quickForm.phone.trim()
+  if (!phone) {
+    ElMessage.warning('请输入目标号码')
+    return
+  }
+  const isReal = quickDialIsReal.value
+  const lineName = quickDialLine.value?.name ?? ''
   quickDialing.value = true
   try {
     const created = await dialApi.quickDial({
-      phone: quickForm.phone,
+      phone,
       customerName: quickForm.customerName,
       companyName: quickForm.companyName || '即时外呼',
+      lineId: quickForm.lineId || null,
       autoCustomer: quickForm.autoCustomer
     })
     upsertCall(created)
     activeUuid.value = created.uuid
     if (appStore.isMobile) mobileInChat.value = true
     quickDialOpen.value = false
-    ElMessage.success(`已发起呼叫 ${created.phone}，等待实时接通...`)
+    ElMessage.success(
+      isReal
+        ? `已通过「${lineName}」发起实线呼叫 ${created.phone}，等待客户接听...`
+        : `已发起模拟呼叫 ${created.phone}，等待接通...`
+    )
   } catch (e: unknown) {
     ElMessage.error(e instanceof Error ? e.message : '发起外呼失败')
   } finally {
@@ -476,7 +553,8 @@ function getLastText(c: LiveCallView): string {
     const m = c.chatList[i]
     if (m && m.type !== 'divider') return m.text
   }
-  return '正在振铃等待接通...'
+  // No bubble was ever exchanged: an ended call was never answered, it is not still ringing
+  return c.intention === 9 ? '未接通，通话已结束' : '正在振铃等待接通...'
 }
 
 function sessionTag(c: LiveCallView): { label: string; type: 'danger' | 'primary' | 'success' | 'warning' } {
@@ -791,6 +869,22 @@ onUnmounted(() => {
 .time-sub {
   font-size: 11px;
   color: var(--app-text-muted);
+}
+.wx-item-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  white-space: nowrap;
+}
+.round-sub {
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--app-text-secondary);
+  background: var(--app-surface-subtle);
+  border: 1px solid var(--app-border);
 }
 .wx-preview {
   font-size: 12px;

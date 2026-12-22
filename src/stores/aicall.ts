@@ -40,6 +40,36 @@ import type {
   VoiceprintItem
 } from '@/types/domain'
 
+// The three settings the editor offers a fixed list for. Scripts saved before those lists existed carry other
+// values ("none" / "office", a volume of 18, a sentence number of 500), which the editor would show as a blank
+// control or as the raw number.
+const BACK_VOICE_OPTIONS: ReadonlySet<string> = new Set([
+  '办公室轻度环境音（FreeSWITCH）',
+  '呼叫中心标准底噪',
+  '无背景音'
+])
+const LEGACY_BACK_VOICE: ReadonlyMap<string, string> = new Map([
+  ['none', '无背景音'],
+  ['office', '办公室轻度环境音（FreeSWITCH）']
+])
+const BACK_VOLUME_OPTIONS: ReadonlySet<number> = new Set([-2, -1, 0, 1, 2])
+const ASR_START_SENTENCE_OPTIONS: ReadonlySet<number> = new Set([0, 1, 2, 3])
+
+function pickListedNumber(value: unknown, options: ReadonlySet<number>, fallback: number): number {
+  return typeof value === 'number' && options.has(value) ? value : fallback
+}
+
+/** Bring the three list-valued settings onto their list. Nothing in a call reads them, so this only changes what the editor shows. */
+function normalizeScriptSettings(raw: ScriptSettings): ScriptSettings {
+  const backVoice = typeof raw.backVoice === 'string' ? raw.backVoice.trim() : ''
+  return {
+    ...raw,
+    backVoice: LEGACY_BACK_VOICE.get(backVoice) ?? (BACK_VOICE_OPTIONS.has(backVoice) ? backVoice : '无背景音'),
+    backVolume: pickListedNumber(raw.backVolume, BACK_VOLUME_OPTIONS, 0),
+    asrStartSentence: pickListedNumber(raw.asrStartSentence, ASR_START_SENTENCE_OPTIONS, 1)
+  }
+}
+
 export const useAiCallStore = defineStore('aicall', () => {
   const botGroups = ref<BotGroup[]>(createInitialBotGroups())
   const scripts = ref<ScriptItem[]>(createInitialScripts())
@@ -53,10 +83,12 @@ export const useAiCallStore = defineStore('aicall', () => {
 
   const botLoaded = ref(false)
   const activeWorkspaceScriptId = ref<number | null>(null)
+  const workspaceVersionNo = ref<number | null>(null)
   const workspaceLoading = ref(false)
   const workspaceSaving = ref(false)
   let saveTimer: ReturnType<typeof setTimeout> | null = null
   let pendingSaveScriptId: number | null = null
+  let inFlightSavePromise: Promise<void> | null = null
   let workspaceLoadSeq = 0
 
   // 正在呼叫实时监控
@@ -78,7 +110,7 @@ export const useAiCallStore = defineStore('aicall', () => {
     customWords: ['不需要推销', '同行勿扰', '不要加我微信'],
     joinBlacklist: false,
     blacklistDays: -1,
-    voiceprintEnabled: true,
+    voiceprintEnabled: false,
     voiceprintAccounts: [
       { id: 'acc-1', label: 'hz_admin（张顾问）' },
       { id: 'acc-2', label: 'sh_ops（李顾问）' }
@@ -150,9 +182,13 @@ export const useAiCallStore = defineStore('aicall', () => {
       kbGroups.value = ws.kbGroups?.length ? ws.kbGroups : createInitialKbGroups()
       kbItems.value = Array.isArray(ws.kbItems) ? ws.kbItems : []
       afterCallRules.value = Array.isArray(ws.afterCallRules) ? ws.afterCallRules : []
-      scriptSettings.value = { ...createInitialScriptSettings(), ...(ws.settings || {}) }
+      scriptSettings.value = normalizeScriptSettings({
+        ...createInitialScriptSettings(),
+        ...(ws.settings || {})
+      })
       trainHistory.value = Array.isArray(ws.trainHistory) ? ws.trainHistory : []
       activeWorkspaceScriptId.value = scriptId
+      workspaceVersionNo.value = ws.revision?.versionNo ?? null
       return ws
     } finally {
       if (seq === workspaceLoadSeq) workspaceLoading.value = false
@@ -166,31 +202,47 @@ export const useAiCallStore = defineStore('aicall', () => {
     }
     pendingSaveScriptId = null
     if (activeWorkspaceScriptId.value !== scriptId) return
-    workspaceSaving.value = true
-    try {
-      const curScript = scripts.value.find(s => s.id === scriptId)
-      const ws = await botApi.saveWorkspace(scriptId, {
-        flows: flows.value,
-        kbGroups: kbGroups.value,
-        kbItems: kbItems.value,
-        afterCallRules: afterCallRules.value,
-        settings: scriptSettings.value,
-        meta: curScript
-          ? {
-              name: curScript.name,
-              desc: curScript.desc,
-              industry: curScript.industry,
-              subIndustry: curScript.subIndustry,
-              groupId: curScript.groupId
-            }
-          : undefined
-      })
+    if (inFlightSavePromise) {
+      await inFlightSavePromise.catch(() => {})
       if (activeWorkspaceScriptId.value !== scriptId) return
-      const idx = scripts.value.findIndex(s => s.id === ws.script.id)
-      if (idx >= 0) scripts.value[idx] = ws.script
-      if (Array.isArray(ws.kbItems)) kbItems.value = ws.kbItems
+    }
+    const run = (async () => {
+      workspaceSaving.value = true
+      try {
+        const curScript = scripts.value.find(s => s.id === scriptId)
+        const ws = await botApi.saveWorkspace(scriptId, {
+          expectedVersionNo: workspaceVersionNo.value ?? undefined,
+          flows: flows.value,
+          kbGroups: kbGroups.value,
+          kbItems: kbItems.value,
+          afterCallRules: afterCallRules.value,
+          settings: scriptSettings.value,
+          meta: curScript
+            ? {
+                name: curScript.name,
+                desc: curScript.desc,
+                industry: curScript.industry,
+                subIndustry: curScript.subIndustry,
+                groupId: curScript.groupId
+              }
+            : undefined
+        })
+        if (activeWorkspaceScriptId.value !== scriptId) return
+        workspaceVersionNo.value = ws.revision?.versionNo ?? workspaceVersionNo.value
+        const idx = scripts.value.findIndex(s => s.id === ws.script.id)
+        if (idx >= 0) scripts.value[idx] = ws.script
+        if (Array.isArray(ws.kbItems)) kbItems.value = ws.kbItems
+      } finally {
+        workspaceSaving.value = false
+      }
+    })()
+    inFlightSavePromise = run
+    try {
+      await run
     } finally {
-      workspaceSaving.value = false
+      if (inFlightSavePromise === run) {
+        inFlightSavePromise = null
+      }
     }
   }
 
@@ -236,6 +288,37 @@ export const useAiCallStore = defineStore('aicall', () => {
     const created = await botApi.createScript(payload)
     scripts.value.unshift(created)
     return created
+  }
+
+  async function exportScript(scriptId: number): Promise<string> {
+    if (activeWorkspaceScriptId.value === scriptId) {
+      await flushPendingSave().catch(() => {})
+    }
+    const pkg = await botApi.exportScript(scriptId)
+    const rawName = (pkg.script?.name || `script-${scriptId}`).trim()
+    const safeName = rawName.replace(/[\\/:*?"<>|]/g, '_') || `script-${scriptId}`
+    const fileName = `${safeName}.bot.json`
+    const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = fileName
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    return fileName
+  }
+
+  async function importScript(payload: {
+    name?: string
+    groupId?: number
+    category?: string
+    packageData: Record<string, unknown>
+  }) {
+    const res = await botApi.importScript(payload)
+    scripts.value.unshift(res.script)
+    return res
   }
 
   async function deleteScript(scriptId: number) {
@@ -312,6 +395,8 @@ export const useAiCallStore = defineStore('aicall', () => {
     enableScript,
     createGroup,
     createScript,
+    exportScript,
+    importScript,
     deleteScript,
     createSemanticLabel,
     deleteSemanticLabel,

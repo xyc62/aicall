@@ -127,6 +127,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '@/api/admin'
+import { appendTenantQuery } from '@/api/http'
 import { useAppStore } from '@/stores/app'
 import InfoTip from '@/components/InfoTip.vue'
 import VoiceCloneUploadDialog from '@/components/voice/VoiceCloneUploadDialog.vue'
@@ -143,7 +144,8 @@ let refreshTimer: number | null = null
 
 function playVoice(row: VoiceProfileItem) {
   previewVoice.value = row
-  previewUrl.value = `/api/v1/admin/voices/${row.id}/preview?kind=auto&_t=${Date.now()}`
+  // Played straight from the URL by an <audio> element, so the tenant travels as a query parameter
+  previewUrl.value = appendTenantQuery(`/api/v1/admin/voices/${row.id}/preview?kind=auto&_t=${Date.now()}`)
 }
 
 function onPreviewError() {

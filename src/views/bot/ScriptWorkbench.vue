@@ -21,7 +21,7 @@
       </div>
 
       <div class="wb-right">
-        <el-button text circle title="下载导出" @click="ElMessage.success(`正在打包导出话术（${script.size}）`)">
+        <el-button text circle title="下载导出" :loading="exporting" @click="handleExport">
           <el-icon><Download /></el-icon>
         </el-button>
         <el-button text circle title="发布" :loading="reloading" :disabled="script.status === 'online'" @click="handlePublish">
@@ -95,6 +95,7 @@ const emit = defineEmits<{
 const aiStore = useAiCallStore()
 const activeTab = ref<WorkbenchTabKey>(props.initialTab)
 const reloading = ref(false)
+const exporting = ref(false)
 
 watch(
   () => props.initialTab,
@@ -155,6 +156,19 @@ async function handleReload() {
     ElMessage.error(e instanceof Error ? e.message : '编译重载失败')
   } finally {
     reloading.value = false
+  }
+}
+
+async function handleExport() {
+  if (!script.value || exporting.value) return
+  exporting.value = true
+  try {
+    const fileName = await aiStore.exportScript(script.value.id)
+    ElMessage.success(`已导出话术包：${fileName}`)
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : '导出话术失败')
+  } finally {
+    exporting.value = false
   }
 }
 

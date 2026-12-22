@@ -6,13 +6,26 @@
         <InfoTip text="支持模拟联调 (sim)、赤兔 WS 实线 (chitu_ws) 与标准 SIP + RTP 实线 (sip_rtp)；配置 SIP 服务器与分机并启用后，语音执行面将自动发起 UDP SIP REGISTER 注册与 60 秒保活。" />
       </div>
       <div class="header-actions">
+        <el-select
+          v-if="appStore.isSuperAdmin"
+          v-model="selectedTenantId"
+          clearable
+          placeholder="全部企业"
+          style="width: 180px"
+          @change="loadData"
+        >
+          <el-option v-for="t in tenants" :key="t.id" :label="`${t.name} (${t.code})`" :value="t.id" />
+        </el-select>
         <el-button @click="loadData" :loading="loading">刷新</el-button>
-        <el-button type="primary" @click="openCreate">新增线路</el-button>
+        <el-button v-if="appStore.isSuperAdmin" type="primary" @click="openCreate">新增线路</el-button>
       </div>
     </div>
 
     <div class="app-card table-card">
-      <el-table v-if="!appStore.isMobile" :data="lines" v-loading="loading" stripe style="width: 100%">
+      <el-table v-if="!appStore.isMobile" :data="lines" v-loading="loading" stripe style="width: 100%" empty-text="暂无外呼线路配置">
+        <el-table-column v-if="appStore.isSuperAdmin" prop="tenantName" label="归属企业" min-width="120">
+          <template #default="{ row }">{{ row.tenantName || `#${row.tenantId}` }}</template>
+        </el-table-column>
         <el-table-column prop="name" label="线路名称" min-width="150" />
         <el-table-column label="呼叫模式" width="115">
           <template #default="{ row }">
@@ -38,7 +51,9 @@
               <el-tag size="small" :type="sipStatusType(row.sipStatus)">
                 {{ sipStatusLabel(row.sipStatus) }}
               </el-tag>
-              <span v-if="row.registered && row.localAddr" class="muted tabular">{{ row.localAddr }}</span>
+              <span v-if="row.registered && (row.publicAddr || row.localAddr)" class="muted tabular">
+                {{ row.publicAddr ? `公网 ${row.publicAddr}` : row.localAddr }}
+              </span>
               <span v-if="row.sipError" class="sip-err-text">{{ row.sipError }}</span>
             </div>
           </template>
@@ -61,9 +76,9 @@
         <el-table-column prop="concurrencyLimit" label="并发" width="70" class-name="tabular" />
         <el-table-column label="操作" width="180" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="openEdit(row)">配置</el-button>
+            <el-button link type="primary" size="small" @click="openEdit(row)">{{ appStore.isSuperAdmin ? '配置' : '分配' }}</el-button>
             <el-button link type="warning" size="small" @click="handleRestart(row)">重注</el-button>
-            <el-button link type="danger" size="small" @click="handleDelete(row)">删除</el-button>
+            <el-button v-if="appStore.isSuperAdmin" link type="danger" size="small" @click="handleDelete(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -90,18 +105,23 @@
           <div class="m-actions">
             <el-switch :model-value="row.enabled" @change="togglePower(row, Boolean($event))" />
             <div class="m-btns">
-              <el-button class="touch-btn" @click="openEdit(row)">配置</el-button>
+              <el-button class="touch-btn" @click="openEdit(row)">{{ appStore.isSuperAdmin ? '配置' : '分配' }}</el-button>
               <el-button class="touch-btn" type="warning" plain @click="handleRestart(row)">重注</el-button>
-              <el-button class="touch-btn" type="danger" plain @click="handleDelete(row)">删除</el-button>
+              <el-button v-if="appStore.isSuperAdmin" class="touch-btn" type="danger" plain @click="handleDelete(row)">删除</el-button>
             </div>
           </div>
         </div>
       </div>
     </div>
 
-    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑线路' : '新增线路'" width="min(560px, 94vw)" destroy-on-close>
+    <el-dialog v-model="dialogVisible" :title="editingId ? (appStore.isSuperAdmin ? '编辑线路' : '分配线路归属') : '新增线路'" width="min(560px, 94vw)" destroy-on-close>
       <el-form label-position="top" :model="form">
-        <div class="form-grid-2">
+        <el-form-item v-if="appStore.isSuperAdmin" label="归属企业（划拨给指定公司）" required>
+          <el-select v-model="form.tenantId" style="width: 100%" @change="onTenantChange">
+            <el-option v-for="t in tenants" :key="t.id" :label="`${t.name} (${t.code})`" :value="t.id" />
+          </el-select>
+        </el-form-item>
+        <div v-if="appStore.isSuperAdmin" class="form-grid-2">
           <el-form-item label="线路名称" required>
             <el-input v-model="form.name" placeholder="如 华东外呼主线-01" />
           </el-form-item>
@@ -114,7 +134,7 @@
           </el-form-item>
         </div>
 
-        <div class="form-grid-2">
+        <div v-if="appStore.isSuperAdmin" class="form-grid-2">
           <el-form-item label="媒体传输模式" required>
             <el-select v-model="form.mediaTransport" style="width: 100%" :disabled="form.dialMode === 'chitu_ws'">
               <el-option label="SIP + RTP (rtp)" value="rtp" />
@@ -125,12 +145,18 @@
           <el-form-item v-if="form.dialMode === 'chitu_ws'" label="WS 音频网关接入路径">
             <el-input :model-value="wsIngestHint" readonly />
           </el-form-item>
-          <el-form-item v-else label="默认并发数">
-            <el-input-number v-model="form.concurrencyLimit" :min="1" :max="64" style="width: 100%" />
+          <el-form-item v-else>
+            <template #label>
+              <span class="label-with-tip">
+                默认并发数
+                <InfoTip v-if="form.dialMode === 'sip_rtp'" text="SIP 注册线路同一时间只承载 1 路通话：一个分机注册对应一条语音通路，并发固定为 1。" />
+              </span>
+            </template>
+            <el-input-number v-model="form.concurrencyLimit" :min="1" :max="form.dialMode === 'sip_rtp' ? 1 : 64" :disabled="form.dialMode === 'sip_rtp'" style="width: 100%" />
           </el-form-item>
         </div>
 
-        <div v-if="form.dialMode === 'chitu_ws'" class="form-grid-2">
+        <div v-if="appStore.isSuperAdmin && form.dialMode === 'chitu_ws'" class="form-grid-2">
           <el-form-item label="赤兔坐席号 / thisDN（选填）">
             <el-input v-model="form.ctiSeatNumber" placeholder="留空则优先取绑定坐席或分机号" />
           </el-form-item>
@@ -139,7 +165,7 @@
           </el-form-item>
         </div>
 
-        <div v-if="form.mediaTransport !== 'ws'" class="form-grid-2">
+        <div v-if="appStore.isSuperAdmin && form.mediaTransport !== 'ws'" class="form-grid-2">
           <el-form-item label="SIP 服务器地址">
             <el-input v-model="form.sipServer" placeholder="如 192.168.1.100" />
           </el-form-item>
@@ -148,7 +174,7 @@
           </el-form-item>
         </div>
 
-        <div class="form-grid-2">
+        <div v-if="appStore.isSuperAdmin" class="form-grid-2">
           <el-form-item :label="form.mediaTransport === 'ws' ? '赤兔分机号 (wsExt)' : 'SIP 认证分机'">
             <el-input v-model="form.username" placeholder="如 8001 或 10004_1001" />
           </el-form-item>
@@ -157,14 +183,14 @@
           </el-form-item>
         </div>
 
-        <el-form-item v-if="form.mediaTransport === 'hybrid'" label="赤兔 WS 推流分机号 (wsExt)">
+        <el-form-item v-if="appStore.isSuperAdmin && form.mediaTransport === 'hybrid'" label="赤兔 WS 推流分机号 (wsExt)">
           <el-input v-model="form.wsExt" placeholder="如 10004_1001（混合模式必填）" />
         </el-form-item>
 
         <div class="form-grid-2">
           <el-form-item label="绑定归属坐席">
-            <el-select v-model="form.ownerUserId" clearable placeholder="不指定（公共线路）" style="width: 100%">
-              <el-option v-for="u in users" :key="u.id" :label="`${u.displayName} (${u.username})`" :value="u.id" />
+            <el-select v-model="form.ownerUserId" clearable placeholder="不指定（企业公共线路）" style="width: 100%">
+              <el-option v-for="u in tenantScopedUsers" :key="u.id" :label="`${u.displayName} (${u.username})`" :value="u.id" />
             </el-select>
           </el-form-item>
           <el-form-item label="默认音色标识">
@@ -173,7 +199,7 @@
         </div>
 
         <div class="form-grid-2">
-          <el-form-item v-if="form.dialMode === 'chitu_ws'" label="默认并发数">
+          <el-form-item v-if="appStore.isSuperAdmin && form.dialMode === 'chitu_ws'" label="默认并发数">
             <el-input-number v-model="form.concurrencyLimit" :min="1" :max="64" style="width: 100%" />
           </el-form-item>
           <el-form-item label="启用状态">
@@ -195,11 +221,13 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import InfoTip from '@/components/InfoTip.vue'
-import type { AdminLineItem, AdminUserItem } from '@/types/domain'
+import type { AdminLineItem, AdminTenantItem, AdminUserItem } from '@/types/domain'
 
 const appStore = useAppStore()
 const lines = ref<AdminLineItem[]>([])
 const users = ref<AdminUserItem[]>([])
+const tenants = ref<AdminTenantItem[]>([])
+const selectedTenantId = ref<number | null>(null)
 const loading = ref(false)
 const saving = ref(false)
 const dialogVisible = ref(false)
@@ -207,6 +235,7 @@ const editingId = ref<number | null>(null)
 let refreshTimer: number | null = null
 
 const form = reactive({
+  tenantId: 1 as number,
   name: '',
   enabled: true,
   mediaTransport: 'rtp' as 'rtp' | 'hybrid' | 'ws',
@@ -268,15 +297,32 @@ function scheduleStatusRefresh(delayMs = 1500) {
 function onDialModeChange(mode: 'sim' | 'chitu_ws' | 'sip_rtp') {
   if (mode === 'chitu_ws') {
     form.mediaTransport = 'ws'
-  } else if (mode === 'sip_rtp' && form.mediaTransport === 'ws') {
-    form.mediaTransport = 'rtp'
+  } else if (mode === 'sip_rtp') {
+    if (form.mediaTransport === 'ws') form.mediaTransport = 'rtp'
+    form.concurrencyLimit = 1
+  }
+}
+
+const tenantScopedUsers = computed(() =>
+  users.value.filter(u => !form.tenantId || u.tenantId === form.tenantId)
+)
+
+function onTenantChange() {
+  if (form.ownerUserId != null && !tenantScopedUsers.value.some(u => u.id === form.ownerUserId)) {
+    form.ownerUserId = null
   }
 }
 
 async function loadData() {
   loading.value = true
   try {
-    const [lineList, userList] = await Promise.all([adminApi.listLines(), adminApi.listUsers()])
+    if (appStore.isSuperAdmin && !tenants.value.length) {
+      tenants.value = await adminApi.listTenants()
+    }
+    const [lineList, userList] = await Promise.all([
+      adminApi.listLines(selectedTenantId.value),
+      adminApi.listUsers(appStore.isSuperAdmin ? null : undefined)
+    ])
     lines.value = lineList
     users.value = userList
   } catch (e) {
@@ -289,6 +335,7 @@ async function loadData() {
 function openCreate() {
   editingId.value = null
   Object.assign(form, {
+    tenantId: selectedTenantId.value || 1,
     name: '',
     enabled: true,
     mediaTransport: 'rtp',
@@ -311,6 +358,7 @@ function openCreate() {
 function openEdit(row: AdminLineItem) {
   editingId.value = row.id
   Object.assign(form, {
+    tenantId: row.tenantId || 1,
     name: row.name,
     enabled: row.enabled,
     mediaTransport: row.mediaTransport,
@@ -322,7 +370,7 @@ function openEdit(row: AdminLineItem) {
     ownerUserId: row.ownerUserId,
     scriptId: row.scriptId,
     voiceCode: row.voiceCode,
-    concurrencyLimit: row.concurrencyLimit,
+    concurrencyLimit: row.dialMode === 'sip_rtp' ? 1 : row.concurrencyLimit,
     wsExt: row.wsExt,
     ctiSeatNumber: row.ctiSeatNumber || '',
     ctiDialPath: row.ctiDialPath || ''
@@ -335,6 +383,7 @@ async function submitLine() {
   try {
     const payload = {
       ...form,
+      concurrencyLimit: form.dialMode === 'sip_rtp' ? 1 : form.concurrencyLimit,
       wsExt: form.mediaTransport === 'ws'
         ? form.username
         : form.mediaTransport === 'hybrid'
@@ -416,6 +465,7 @@ onBeforeUnmount(() => {
 .sip-status-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
 .sip-err-text { font-size: 12px; color: var(--el-color-danger); line-height: 1.4; word-break: break-word; }
 .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.label-with-tip { display: inline-flex; align-items: center; gap: 6px; }
 .mobile-list { display: flex; flex-direction: column; gap: 10px; }
 .mobile-item { border: 1px solid var(--app-border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
 .m-top, .m-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }

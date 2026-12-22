@@ -20,7 +20,7 @@
             <span>系统指令描述（Prompt）</span>
             <div class="prompt-btns">
               <el-button size="small" @click="insertVar">+ 插入变量</el-button>
-              <el-button size="small" type="primary" plain @click="ElMessage.success('已完成提示词精简与防幻觉优化')">AI 优化</el-button>
+              <el-button size="small" type="primary" plain disabled title="提示词智能优化能力即将上线">AI 优化（即将上线）</el-button>
             </div>
           </div>
           <el-input v-model="S.llmPrompt" type="textarea" :rows="7" />

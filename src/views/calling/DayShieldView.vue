@@ -6,8 +6,14 @@
         <InfoTip text="包含关键字拦截（系统词库 + 本账号专属词 + 自动加黑）与声纹拦截（识别已知 AI 助理音色并秒挂），全部设置对本账号所有话术生效。" />
       </div>
       <div class="role-switch">
-        <el-tag :type="appStore.isAdmin ? 'warning' : 'info'" size="small">
-          {{ appStore.isAdmin ? '管理员权限 · 可编辑全平台词库' : '企业坐席 · 系统词库只读' }}
+        <el-tag :type="appStore.isSuperAdmin ? 'warning' : appStore.isAdmin ? 'success' : 'info'" size="small">
+          {{
+            appStore.isSuperAdmin
+              ? '超级管理员 · 可编辑全平台词库'
+              : appStore.isAdmin
+                ? '租户管理员 · 可编辑本企业专属词'
+                : '企业坐席 · 天盾策略只读'
+          }}
         </el-tag>
       </div>
     </div>
@@ -55,7 +61,12 @@
               <div class="cat-head" @click="cat.expanded = !cat.expanded">
                 <div class="cat-left">
                   <div @click.stop>
-                    <el-checkbox v-model="cat.enabled" @change="onCatToggle(cat)" />
+                    <el-checkbox
+                      v-model="cat.enabled"
+                      :disabled="!DS.superAdminView"
+                      :title="DS.superAdminView ? '切换全平台系统词库启用状态' : '系统词库开关仅超级管理员可修改'"
+                      @change="onCatToggle(cat)"
+                    />
                   </div>
                   <strong>{{ cat.name }}</strong>
                   <el-tag type="info" size="small" class="tabular">{{ cat.words.length }} 个词</el-tag>
@@ -124,7 +135,7 @@
               <InfoTip text="系统词库未命中时继续匹配本账号专属词，支持英文逗号分隔及正则表达式；命中后立即挂机，且不会写入全平台全局库。" />
               <el-tag type="info" size="small" class="tabular">{{ DS.customWords.length }} 个词</el-tag>
             </div>
-            <el-button v-if="!customEditing" size="small" type="primary" @click="openCustomEdit">编辑</el-button>
+            <el-button v-if="appStore.isAdmin && !customEditing" size="small" type="primary" @click="openCustomEdit">编辑</el-button>
           </div>
 
           <template v-if="customEditing">
@@ -161,14 +172,14 @@
           </div>
 
           <div class="black-row">
-            <el-checkbox v-model="DS.joinBlacklist" @change="onBlacklistToggle">
+            <el-checkbox v-model="DS.joinBlacklist" :disabled="!appStore.isAdmin" @change="onBlacklistToggle">
               命中后把号码加入本账号黑名单
             </el-checkbox>
             <div class="days-inline">
               <span>有效期</span>
               <el-select
                 v-model="DS.blacklistDays"
-                :disabled="!DS.joinBlacklist"
+                :disabled="!appStore.isAdmin || !DS.joinBlacklist"
                 style="width: 132px"
                 @change="ElMessage.success('黑名单拦截有效期已更新并生效')"
               >
@@ -183,88 +194,16 @@
       <div v-else class="shield-main">
         <section class="app-card vp-switch-card">
           <div class="step-title">
-            <h2>开启声纹拦截</h2>
-            <el-tag :type="DS.voiceprintEnabled ? 'success' : 'info'" size="small">
-              {{ DS.voiceprintEnabled ? '拦截中' : '已关闭' }}
-            </el-tag>
-            <InfoTip text="分析通话中对方音色，若匹配声纹库中已知的 AI 通话助理则立即挂断（需提前由人工对 AI 通话录音进行标注入库）。" />
+            <h2>声纹拦截</h2>
+            <el-tag type="info" size="small">即将上线</el-tag>
+            <InfoTip text="声纹识别与入库服务尚未接入后端，上线后可识别并自动拦截已知 AI 通话助理音色。" />
           </div>
-          <el-switch v-model="DS.voiceprintEnabled" @change="ElMessage.success(DS.voiceprintEnabled ? '声纹拦截已开启' : '声纹拦截已关闭')" />
         </section>
-
-        <div v-if="DS.superAdminView" class="vp-filter-bar">
-          <el-select v-model="vpAccount" clearable placeholder="全部生成账号" style="width: 190px">
-            <el-option v-for="a in DS.voiceprintAccounts" :key="a.id" :label="a.label" :value="a.id" />
-          </el-select>
-          <el-input v-model="vpSearch" clearable placeholder="编号或对方号码..." style="width: 220px" />
-        </div>
-
         <div class="app-card">
-          <el-table :key="DS.superAdminView ? 'vp-admin' : 'vp-normal'" :data="filteredVoiceprints" stripe style="width: 100%" empty-text="暂无声纹">
-            <el-table-column prop="id" label="编号" width="136" />
-            <el-table-column label="入库时间" width="118">
-              <template #default="{ row }">{{ row.createTime.slice(5, 16) }}</template>
-            </el-table-column>
-            <el-table-column v-if="DS.superAdminView" label="生成账号" width="120">
-              <template #default="{ row }">
-                <div>{{ row.markUsername }}</div>
-                <div style="font-size: 11px; color: var(--app-text-muted)">{{ row.markRealName }}</div>
-              </template>
-            </el-table-column>
-            <el-table-column v-if="DS.superAdminView" prop="phone" label="对方号码" width="126" />
-            <el-table-column prop="callUuid" label="通话编号" min-width="124" />
-            <el-table-column label="录音段数" width="90">
-              <template #default="{ row }">
-                <el-tag type="success" size="small" class="tabular">{{ row.segmentCount }} 段</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="命中次数" width="90">
-              <template #default="{ row }">
-                <el-tag :type="row.hitCount > 0 ? 'warning' : 'info'" size="small" class="tabular">{{ row.hitCount }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="最近命中" width="118">
-              <template #default="{ row }">{{ row.lastHitTime ? row.lastHitTime.slice(5, 16) : '--' }}</template>
-            </el-table-column>
-            <el-table-column label="操作" width="138" fixed="right">
-              <template #default="{ row }">
-                <el-button size="small" type="primary" plain @click="audioTarget = row">试听</el-button>
-                <el-button v-if="row.canDelete" size="small" type="danger" plain @click="deleteTarget = row">删除</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
+          <el-empty description="声纹拦截功能暂未接入后端服务" />
         </div>
       </div>
     </div>
-
-    <!-- 多段原始录音试听弹窗 -->
-    <el-dialog :model-value="audioTarget !== null" title="原始录音" width="min(460px, 94vw)" @close="audioTarget = null">
-      <div v-if="audioTarget" class="seg-list">
-        <div class="seg-sub tabular">{{ audioTarget.phone }} · 共 {{ audioTarget.segments.length }} 段</div>
-        <div v-for="seg in audioTarget.segments" :key="seg.sortNo" class="seg-card">
-          <div class="seg-head">
-            <strong>第 {{ seg.sortNo }} 段</strong>
-            <el-tag type="info" size="small" class="tabular">{{ seg.durationLabel }}</el-tag>
-          </div>
-          <div class="seg-text">{{ seg.text }}</div>
-          <el-button size="small" type="primary" plain @click="ElMessage.info(`正在播放 ${audioTarget.id} 第 ${seg.sortNo} 段录音`)">
-            ▶ 播放音频
-          </el-button>
-        </div>
-      </div>
-    </el-dialog>
-
-    <!-- 删除声纹不可逆确认弹窗 -->
-    <el-dialog :model-value="deleteTarget !== null" title="删除声纹" width="min(400px, 94vw)" @close="deleteTarget = null">
-      <div v-if="deleteTarget" class="del-confirm-body">
-        <div class="del-title">确认删除声纹 {{ deleteTarget.id }}？</div>
-        <div class="del-warn">删除后全系统不再使用这条声纹，且不可恢复。</div>
-      </div>
-      <template #footer>
-        <el-button @click="deleteTarget = null">取消</el-button>
-        <el-button type="danger" @click="confirmDeleteVp">确认删除</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
@@ -276,7 +215,7 @@ import { VALID_DAY_OPTIONS } from '@/data/seed'
 import { useAiCallStore } from '@/stores/aicall'
 import { useAppStore } from '@/stores/app'
 import InfoTip from '@/components/InfoTip.vue'
-import type { ShieldCategory, VoiceprintItem } from '@/types/domain'
+import type { ShieldCategory } from '@/types/domain'
 
 const appStore = useAppStore()
 const aiStore = useAiCallStore()
@@ -288,17 +227,13 @@ const customDraft = ref('')
 const editingCatId = ref<string | null>(null)
 const catEditDraft = ref('')
 
-const vpAccount = ref('')
-const vpSearch = ref('')
-const audioTarget = ref<VoiceprintItem | null>(null)
-const deleteTarget = ref<VoiceprintItem | null>(null)
-
 watchEffect(() => {
-  DS.value.superAdminView = appStore.isAdmin
-  if (!appStore.isAdmin) {
+  DS.value.superAdminView = appStore.isSuperAdmin
+  if (!appStore.isSuperAdmin) {
     editingCatId.value = null
-    vpAccount.value = ''
-    vpSearch.value = ''
+  }
+  if (!appStore.isAdmin) {
+    customEditing.value = false
   }
 })
 
@@ -326,16 +261,12 @@ onMounted(syncShieldFromBackend)
 
 const enabledCount = computed(() => DS.value.sysCategories.filter(c => c.enabled).length)
 
-const filteredVoiceprints = computed(() =>
-  DS.value.voiceprints.filter(v => {
-    if (!DS.value.superAdminView) return true
-    if (vpAccount.value && v.accountId !== vpAccount.value) return false
-    if (vpSearch.value && !(v.id + v.phone + v.callUuid).toLowerCase().includes(vpSearch.value.trim().toLowerCase())) return false
-    return true
-  })
-)
-
 async function onCatToggle(cat: ShieldCategory) {
+  if (!appStore.isSuperAdmin) {
+    cat.enabled = !cat.enabled
+    ElMessage.warning('系统词库开关仅超级管理员可修改')
+    return
+  }
   try {
     await adminApi.toggleShieldCategory(Number(cat.id), cat.enabled)
     ElMessage.success(`系统词库「${cat.name}」已${cat.enabled ? '启用拦截' : '停用'}并热同步`)
@@ -415,13 +346,6 @@ async function onBlacklistToggle() {
     DS.value.joinBlacklist = !DS.value.joinBlacklist
     ElMessage.error(e instanceof Error ? e.message : '保存失败')
   }
-}
-
-function confirmDeleteVp() {
-  if (!deleteTarget.value) return
-  DS.value.voiceprints = DS.value.voiceprints.filter(v => v.id !== deleteTarget.value!.id)
-  deleteTarget.value = null
-  ElMessage.success('声纹记录已删除，全系统不再匹配该声纹')
 }
 </script>
 

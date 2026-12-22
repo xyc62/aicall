@@ -54,8 +54,18 @@
           style="width: 100%; height: 34px"
           @error="onNodeAudioError"
         />
-        <div v-if="!isJump && draft.extraWords && draft.extraWords.length" class="extra-hint">
-          已配置 {{ draft.extraWords.length }} 条轮播备用话术
+        <div v-if="!isJump && draft.extraWords && draft.extraWords.length" class="extra-list">
+          <div v-for="(_w, idx) in draft.extraWords" :key="idx" class="extra-row">
+            <el-input
+              v-model="draft.extraWords[idx]"
+              type="textarea"
+              :rows="2"
+              maxlength="200"
+              show-word-limit
+              :placeholder="`请输入第 ${idx + 1} 条轮播备用话术`"
+            />
+            <el-button size="small" type="danger" plain @click="removeExtraWord(idx)">删除</el-button>
+          </div>
         </div>
       </section>
 
@@ -84,7 +94,7 @@
         <div class="section-head">
           <div class="head-with-tip">
             <span>回答分支</span>
-            <InfoTip text="开启“全部流转”后客户任意回复均进入统一出口；关闭后按各勾选分支的关键词与问法路由，点铅笔图标可做正则校验。" />
+            <InfoTip text="系统分支默认继承全平台系统关键词，铅笔图标可补充本节点关键词或转为自定义。同一句客户原话按「自定义 &gt; 拒绝 &gt; 否定 &gt; 肯定」的顺序匹配；被「不」否定的词与「有没有」「是不是」这类正反问句不算命中。勾选状态控制该分支是否参与路由。" />
           </div>
           <div class="switch-inline">
             <span>全部流转</span>
@@ -97,11 +107,20 @@
         </el-tag>
 
         <template v-else>
+          <el-alert v-if="systemFailed && !systemLibrary" type="error" :closable="false" show-icon class="system-note">
+            <span>系统关键词加载失败</span>
+            <el-button text size="small" type="primary" @click="loadSystem(true)">重试</el-button>
+          </el-alert>
+          <el-alert v-else-if="systemLibrary && !systemLibrary.enabled" type="warning" :closable="false" show-icon class="system-note" title="系统关键词已停用，继承分支当前只匹配节点关键词" />
+
           <div class="branch-grid">
             <div v-for="b in sysBranches" :key="b.id" class="branch-row">
               <el-checkbox v-model="b.checked" :disabled="b.locked">
                 {{ b.title }}
-                <span class="kw-badge tabular">{{ countKeywords(b.keys) }}</span>
+                <span v-if="systemCount(b) !== null" class="kw-badge system tabular" :class="{ detached: b.useSysKeys === false }">
+                  {{ b.useSysKeys === false ? '自定义' : `系统 ${systemCount(b)}` }}
+                </span>
+                <span v-if="countKeywords(b.keys)" class="kw-badge tabular">{{ countKeywords(b.keys) }}</span>
               </el-checkbox>
               <el-button text size="small" @click="openBranchEdit(b)">
                 <el-icon><Edit /></el-icon>
@@ -209,6 +228,7 @@
     :visible="editingBranch !== null"
     :branch="editingBranch"
     :candidate-nodes="candidateNodes"
+    :node-branches="draft?.branches || []"
     @close="editingBranch = null"
     @save="handleSaveBranch"
   />
@@ -223,6 +243,8 @@ import { botApi } from '@/api/bot'
 import { findMatchingCloneVoice, resolveTtsVoiceCode } from '@/utils/voiceCatalog'
 import { useAiCallStore } from '@/stores/aicall'
 import { useAppStore } from '@/stores/app'
+import { useSystemKeywords } from '@/composables/useSystemKeywords'
+import { categoryOf, splitKeywords } from '@/utils/branchMatch'
 import InfoTip from '@/components/InfoTip.vue'
 import BranchEditDialog from './BranchEditDialog.vue'
 import type { FlowBranch, FlowNodeItem, ScriptFlow } from '@/types/domain'
@@ -247,6 +269,7 @@ const editingBranch = ref<FlowBranch | null>(null)
 const isNewBranch = ref(false)
 const nodeAudioBusy = ref(false)
 const nodePreviewUrl = ref('')
+const { library: systemLibrary, failed: systemFailed, load: loadSystem } = useSystemKeywords()
 
 watch(
   () => props.node,
@@ -255,6 +278,7 @@ watch(
     editingBranch.value = null
     nodePreviewUrl.value = ''
     nodeAudioBusy.value = false
+    if (val && val.nodeType !== 301) void loadSystem()
   },
   { immediate: true }
 )
@@ -277,7 +301,14 @@ const customBranches = computed(() => (draft.value?.branches || []).filter(b => 
 const candidateNodes = computed(() => props.allFlowNodes.filter(n => n.id !== draft.value?.id))
 
 function countKeywords(keys: string): number {
-  return keys ? keys.split(',').filter(s => s.trim()).length : 0
+  return splitKeywords(keys).length
+}
+
+/** How many shared words a 肯定 / 否定 / 拒绝 branch answers to; null until the library has loaded, or for other branches. */
+function systemCount(b: FlowBranch): number | null {
+  const category = categoryOf(b)
+  if (!systemLibrary.value || !category) return null
+  return systemLibrary.value[category].length
 }
 
 function syncLiveNodeRecordFlag(nodeId: number, recorded: boolean) {
@@ -362,8 +393,12 @@ async function deleteNodeAudio() {
 function addExtraWord() {
   if (!draft.value) return
   draft.value.extraWords = draft.value.extraWords || []
-  draft.value.extraWords.push(`轮播备用话术 #${draft.value.extraWords.length + 1}`)
-  ElMessage.success('已添加一条轮播备用话术')
+  draft.value.extraWords.push('')
+}
+
+function removeExtraWord(idx: number) {
+  if (!draft.value?.extraWords) return
+  draft.value.extraWords.splice(idx, 1)
 }
 
 function openBranchEdit(b: FlowBranch) {
@@ -422,6 +457,11 @@ function handleConfirm() {
     return
   }
   draft.value.name = draft.value.name.trim()
+  if (Array.isArray(draft.value.extraWords)) {
+    draft.value.extraWords = draft.value.extraWords
+      .map(w => w.trim())
+      .filter(w => Boolean(w) && !w.startsWith('轮播备用话术 #'))
+  }
   if (draft.value.nodeType === 301 && draft.value.jumpType === 'specified') {
     if (!draft.value.jumpTargetFlowId) {
       ElMessage.warning('请选择要跳转的目标流程')
@@ -449,6 +489,16 @@ function handleConfirm() {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+.extra-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.extra-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
 }
 .grid-2 {
   display: grid;
@@ -523,6 +573,20 @@ function handleConfirm() {
   background: var(--app-surface-hover);
   color: var(--app-text-muted);
   margin-left: 4px;
+}
+.kw-badge.system {
+  background: var(--app-primary-soft);
+  color: var(--app-primary);
+}
+.kw-badge.system.detached {
+  background: var(--app-surface-hover);
+  color: var(--app-text-muted);
+}
+.kw-badge + .kw-badge {
+  margin-left: 2px;
+}
+.system-note {
+  width: 100%;
 }
 .custom-bar {
   display: flex;
