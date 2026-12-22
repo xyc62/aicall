@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 import wave
 from pathlib import Path
@@ -99,6 +100,7 @@ async def test_bge_semantic_rescue_and_llm_fallback_preserve_main_cursor():
 
 def test_ws_media_auth_handshake_and_voice_preview_api():
     app = create_app(auto_bootstrap=False)
+    app.state.runtime.configs["tts"] = {"allowPlaceholderAudio": True}  # real media needs a speech engine; tests use the tone
     headers = {"X-Internal-Token": INTERNAL_TOKEN}
 
     with TestClient(app) as client:
@@ -378,3 +380,52 @@ def test_breeze_clone_multipart_protocol_and_no_silent_fake_fallback(tmp_path: P
         assert r_err.status_code == 502
         assert "参考音频过短" in r_err.json()["detail"]
         assert client.get("/internal/v1/script-audio/1/flow_102", headers=headers).status_code == 404
+
+
+def test_tts_engine_status_and_placeholder_rules(caplog: pytest.LogCaptureFixture):
+    """A real person must never be played the placeholder tone: it is only for simulation and tests."""
+    caplog.set_level(logging.WARNING)
+    from app import media_engines
+
+    # Nothing configured -> unavailable, with the reason (a bare NLS token is not enough)
+    ok, why = media_engines.tts_engine_status({"provider": "aliyun"}, {"aliyunNlsToken": "x" * 32})
+    assert not ok and "AppKey" in why
+    assert media_engines.tts_engine_status({"provider": "aliyun"}, {"aliyunAppKey": "ak"}) == (True, "aliyun")
+    assert media_engines.tts_engine_status({"qianwenApiKey": "k"}) == (True, "qianwen")
+    # Cloned CosyVoice voices only exist behind Qianwen
+    ok, why = media_engines.tts_engine_status({"provider": "aliyun"}, {"aliyunAppKey": "ak"}, voice_code="cosyvoice-v1-zhang")
+    assert not ok and "通义千问" in why
+    assert media_engines.tts_engine_status({"qianwenApiKey": "k"}, voice_code="cosyvoice-v1-zhang") == (True, "qianwen")
+    assert media_engines.tts_engine_status({"allowPlaceholderAudio": True}) == (True, "placeholder")
+
+    # Non-strict synthesis falls back to the tone but says so in the log; strict synthesis refuses
+    media_engines._placeholder_warned_at = 0.0
+    tone = asyncio.run(media_engines.synthesize_pcm16("测试占位", {"provider": "aliyun"}))
+    assert tone and "placeholder tone" in caplog.text
+    with pytest.raises(RuntimeError, match="占位音频"):
+        asyncio.run(media_engines.synthesize_pcm16("测试占位", {"provider": "aliyun"}, strict=True))
+    assert asyncio.run(media_engines.synthesize_pcm16("测试占位", {"allowPlaceholderAudio": True}, strict=True)) == tone
+
+
+def test_real_media_call_is_refused_without_a_speech_engine():
+    app = create_app(auto_bootstrap=False)
+    headers = {"X-Internal-Token": INTERNAL_TOKEN}
+    graph = _sample_compiled_graph()
+    body = {
+        "callUuid": "call-no-tts-01",
+        "tenantId": "1",
+        "scriptId": str(graph["scriptId"]),
+        "phone": "13800138001",
+        "customerName": "测试",
+        "autoCustomer": False,
+        "compiledGraph": graph,
+    }
+    with TestClient(app) as client:
+        r_real = client.post("/internal/v1/calls/start", headers=headers, json={**body, "realMedia": True})
+        assert r_real.status_code == 502
+        assert "语音合成(TTS)不可用" in r_real.json()["detail"] and "AI引擎配置" in r_real.json()["detail"]
+
+        # A simulated call reaches nobody, so it still starts
+        r_sim = client.post("/internal/v1/calls/start", headers=headers, json={**body, "callUuid": "call-no-tts-02"})
+        assert r_sim.status_code == 200 and r_sim.json()["accepted"] is True
+        client.post("/internal/v1/calls/call-no-tts-02/control", headers=headers, json={"action": "hangup"})

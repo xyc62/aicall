@@ -514,6 +514,7 @@ def test_real_media_external_call_id_correlation_emits_answered_on_ws_connect(mo
     monkeypatch.setattr(httpx.AsyncClient, "post", _capture_post)
 
     app = create_app(auto_bootstrap=False)
+    app.state.runtime.configs["tts"] = {"allowPlaceholderAudio": True}  # real media needs a speech engine; tests use the tone
     headers = {"X-Internal-Token": INTERNAL_TOKEN}
     graph = _sample_compiled_graph()
 
@@ -709,6 +710,7 @@ def test_chitu_1109_reconnect_grace_window_resume_and_ended_storm_guard(monkeypa
 
     _stub_fast_http_callbacks(monkeypatch)
     app = create_app(auto_bootstrap=False)
+    app.state.runtime.configs["tts"] = {"allowPlaceholderAudio": True}  # real media needs a speech engine; tests use the tone
     headers = {"X-Internal-Token": INTERNAL_TOKEN}
     graph = _sample_compiled_graph()
 

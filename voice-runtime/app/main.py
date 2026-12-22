@@ -48,6 +48,10 @@ INTERNAL_TOKEN = os.getenv("AICALL_INTERNAL_TOKEN", "aicall-internal-dev-token-3
 MEDIA_TOKEN = os.getenv("AICALL_MEDIA_TOKEN", INTERNAL_TOKEN)
 APP_ENV = os.getenv("AICALL_ENV", "dev").strip().lower()
 RECORDING_RETENTION_DAYS = max(1, int(os.getenv("AICALL_RECORDING_RETENTION_DAYS", "30")))
+# Base64 length of the largest script audio the runtime accepts: 8MiB (8,388,608 bytes) encodes to 11,184,812
+# characters. The Java gateway enforces the same bound, so a file the frontend's 8MB check lets through is not
+# refused on either side.
+SCRIPT_AUDIO_MAX_BASE64_LEN = 11_200_000
 
 
 async def _validate_probe_url(raw_url: str) -> str | None:
@@ -154,7 +158,12 @@ def create_app(*, auto_bootstrap: bool = True) -> FastAPI:
             await asyncio.sleep(60.0)
             ticks += 1
             with contextlib.suppress(Exception):
+                before = set(state.active_calls.keys())
                 await call_executor.reap_stale_sessions(max_idle_sec=900.0)
+                # A reaped session must not leave its telephony leg hanging
+                for gone in before - set(state.active_calls.keys()):
+                    with contextlib.suppress(Exception):
+                        await sip_manager.hangup_call(gone)
             # Clean expired WAV recordings once per hour off the event loop (skipping active calls)
             if ticks % 60 == 0:
                 with contextlib.suppress(Exception):
@@ -538,7 +547,9 @@ def create_app(*, auto_bootstrap: bool = True) -> FastAPI:
             b64 = b64.split(",", 1)[1]
         if not b64:
             raise HTTPException(422, "缺少音频 Base64 内容")
-        if len(b64) > 10_800_000:
+        # 8MiB encodes to 11,184,812 Base64 characters: the same bound as the Java gateway, so that a file the
+        # frontend's 8MB check lets through is not refused on either side
+        if len(b64) > SCRIPT_AUDIO_MAX_BASE64_LEN:
             raise HTTPException(422, "单条话术音频大小不能超过 8MB")
         try:
             raw = base64.b64decode(b64, validate=True)
@@ -673,7 +684,9 @@ def create_app(*, auto_bootstrap: bool = True) -> FastAPI:
             raise HTTPException(404, "未找到已编译的话术图，请先重载话术")
         try:
             tenant_id = str(body.get("tenantId") or "1")
-            return await dialogue_engine.run_batch_regression(graph, state.shield_rules, tenant_id=tenant_id)
+            return await dialogue_engine.run_batch_regression(
+                graph, state.shield_rules, tenant_id=tenant_id, engine_configs=state.configs
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -705,6 +718,8 @@ def create_app(*, auto_bootstrap: bool = True) -> FastAPI:
                 real_media=bool(body.get("realMedia", False) or dial_mode == "sip_rtp"),
                 spawn_fn=_spawn,
             )
+            if not started.get("accepted", True):
+                raise HTTPException(502, str(started.get("detail") or "呼叫被语音执行面拒绝"))
             if dial_mode == "sip_rtp":
                 lid = int(line_obj.get("id") or body.get("lineId") or 0)
                 try:
@@ -737,6 +752,8 @@ def create_app(*, auto_bootstrap: bool = True) -> FastAPI:
                 await sip_manager.hangup_call(call_uuid)
             elif action == "handover":
                 sip_manager.mute_call(call_uuid)
+            elif action == "resume_ai":
+                sip_manager.resume_call(call_uuid)
             elif action == "agent_say" and reply_pcm:
                 sip_manager.send_agent_audio(call_uuid, reply_pcm)
             if isinstance(res, dict) and "_replyPcm" in res:

@@ -788,6 +788,7 @@ async def handle_ws_media_connection(
     silence_ms = 0.0
     onset_ai_speaking = False
     onset_playback_pct = 100
+    onset_started_at = 0.0
 
     asr_cfg = state.configs.get("asr") or {}
     vad_thr = int(asr_cfg.get("vadEnergyThreshold") or 420)
@@ -808,7 +809,7 @@ async def handle_ws_media_connection(
 
     playback_state = {"start": 0.0, "dur": 0.0}
     tx_state: dict[str, Any] = {"gen": 0, "pace_event": asyncio.Event(), "play_until": 0.0}
-    utterance_queue: asyncio.Queue[tuple[bytes, bool, int]] = asyncio.Queue(maxsize=4)
+    utterance_queue: asyncio.Queue[tuple[bytes, bool, int, bool, int | None, str]] = asyncio.Queue(maxsize=4)
     stop_event = asyncio.Event()
     worker_task: asyncio.Task | None = None
     tx_task: asyncio.Task | None = None
@@ -868,12 +869,19 @@ async def handle_ws_media_connection(
                 await tx_task
         tx_task = None
 
-    def _enqueue_utterance(pcm_data: bytes, ai_speaking: bool, playback_pct: int) -> None:
+    def _predates_line(started_at: float) -> bool:
+        return started_at > 0.0 and playback_state["start"] > 0.0 and started_at < playback_state["start"]
+
+    def _enqueue_utterance(pcm_data: bytes, ai_speaking: bool, playback_pct: int, started_at: float) -> None:
         if utterance_queue.full():
             with contextlib.suppress(asyncio.QueueEmpty):
                 utterance_queue.get_nowait()
+        epoch_fn = getattr(call_executor, "current_turn_epoch", None)
+        turn_epoch = epoch_fn(call_uuid) if callable(epoch_fn) else None
+        utt_id = f"ws-{uuid.uuid4().hex[:12]}"
+        pre_line = _predates_line(started_at)
         with contextlib.suppress(asyncio.QueueFull):
-            utterance_queue.put_nowait((pcm_data, ai_speaking, playback_pct))
+            utterance_queue.put_nowait((pcm_data, ai_speaking, playback_pct, pre_line, turn_epoch, utt_id))
 
     async def _start_tx_audio(pcm_bytes: bytes) -> None:
         nonlocal tx_task
@@ -896,13 +904,20 @@ async def handle_ws_media_connection(
         nonlocal call_ended_by_ai
         while not stop_event.is_set():
             try:
-                utterance_pcm, ai_speaking, playback_pct = await asyncio.wait_for(utterance_queue.get(), timeout=0.5)
+                utterance_pcm, ai_speaking, playback_pct, pre_line, turn_epoch, utterance_id = await asyncio.wait_for(
+                    utterance_queue.get(), timeout=0.5
+                )
             except asyncio.TimeoutError:
                 continue
             try:
                 text = await transcribe_pcm16(utterance_pcm, state.configs.get("asr") or {}, http_client=http_client)
                 if not text or stop_event.is_set():
                     continue
+                if ai_speaking and pre_line:
+                    await _stop_tx_audio()
+                    with contextlib.suppress(Exception):
+                        await _send_ws_json(ws, send_lock, {"type": "killAudio", "stream_id": stream_id})
+                    ai_speaking = False
                 res = await call_executor.control_call(
                     call_uuid,
                     "customer_say",
@@ -910,6 +925,8 @@ async def handle_ws_media_connection(
                     record_customer_tts=False,
                     ai_speaking=ai_speaking,
                     playback_progress_pct=playback_pct,
+                    client_epoch=turn_epoch,
+                    utterance_id=utterance_id,
                 )
                 if res.get("mutedByHandover") or stop_event.is_set():
                     continue
@@ -1160,6 +1177,7 @@ async def handle_ws_media_connection(
                                     if esc_replay and not speech_active:
                                         speech_active = True
                                         onset_ai_speaking, onset_playback_pct = _current_playback_status()
+                                        onset_started_at = now_m
                                         for head in esc_replay:
                                             asr_buf.extend(head[: max(0, max_asr_bytes - len(asr_buf))])
                                         esc_replay.clear()
@@ -1183,21 +1201,24 @@ async def handle_ws_media_connection(
                     if not speech_active:
                         speech_active = True
                         onset_ai_speaking, onset_playback_pct = _current_playback_status()
+                        onset_started_at = time.monotonic()
                     silence_ms = 0.0
                     asr_buf.extend(customer_pcm[: max(0, max_asr_bytes - len(asr_buf))])
                     if len(asr_buf) >= max_asr_bytes:
-                        _enqueue_utterance(bytes(asr_buf), onset_ai_speaking, onset_playback_pct)
+                        _enqueue_utterance(bytes(asr_buf), onset_ai_speaking, onset_playback_pct, onset_started_at)
                         asr_buf.clear()
                         speech_active = False
                         silence_ms = 0.0
+                        onset_started_at = 0.0
                 elif speech_active:
                     asr_buf.extend(customer_pcm[: max(0, max_asr_bytes - len(asr_buf))])
                     silence_ms += frame_dur_ms
                     if silence_ms >= vad_silence_ms or len(asr_buf) >= max_asr_bytes:
-                        _enqueue_utterance(bytes(asr_buf), onset_ai_speaking, onset_playback_pct)
+                        _enqueue_utterance(bytes(asr_buf), onset_ai_speaking, onset_playback_pct, onset_started_at)
                         asr_buf.clear()
                         speech_active = False
                         silence_ms = 0.0
+                        onset_started_at = 0.0
         finally:
             if not opening_task.done():
                 opening_task.cancel()

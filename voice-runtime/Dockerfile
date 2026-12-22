@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY pyproject.toml ./
 RUN pip install --no-cache-dir fastapi uvicorn[standard] httpx websockets pydantic numpy
 COPY app ./app
-RUN mkdir -p /app/var/recordings /app/var/voices \
+RUN mkdir -p /app/var/recordings /app/var/voices /app/var/script_audio \
     && useradd -m -u 10001 aicall \
     && chown -R aicall:aicall /app
 USER aicall

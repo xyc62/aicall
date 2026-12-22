@@ -169,6 +169,46 @@ def _sample_compiled_graph() -> dict:
     }
 
 
+def _graph_with_a_jump_chain(head_break: bool) -> dict:
+    """The sample script with a refusal that runs through a jump node (301) straight into a question: the two
+    sentences are spoken as one line. `head_break` is whether the jump node's sentence may be interrupted."""
+    graph = _sample_compiled_graph()
+    graph["flows"]["10"]["nodeIds"] = [1, 2, 3, 4, 5, 6]
+    graph["nodes"]["5"] = {
+        "id": 5,
+        "name": "挽回跳转",
+        "flowId": 10,
+        "flowName": "主流程",
+        "flowType": 10,
+        "nodeType": 301,
+        "aiword": "同学家长您先别急着拒绝，",
+        "jumpType": "next",
+        "resolvedJumpNodeId": 6,
+        "isBreak": head_break,
+        "breakMode": 2,
+        "breakPercent": 20,
+        "branches": [],
+        "allowedNextNodeIds": [6],
+    }
+    graph["nodes"]["6"] = {
+        "id": 6,
+        "name": "再问一次",
+        "flowId": 10,
+        "flowName": "主流程",
+        "flowType": 10,
+        "nodeType": 101,
+        "aiword": "就两分钟，我先把政策给您讲清楚可以吗？",
+        "isBreak": True,
+        "breakMode": 3,
+        "breakPercent": 40,
+        "branches": [],
+        "allowedNextNodeIds": [],
+    }
+    graph["nodes"]["1"]["branches"][1]["targetNodeId"] = 5
+    graph["nodes"]["1"]["allowedNextNodeIds"] = [2, 3, 4, 5]
+    return graph
+
+
 @pytest.mark.asyncio
 async def test_guard1_stale_epoch_and_guard2_dedup():
     engine = DialogueEngine()

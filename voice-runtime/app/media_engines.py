@@ -304,6 +304,7 @@ class LlmFallbackClient:
         current_node_aiword: str,
         script_name: str,
         llm_cfg: dict[str, Any],
+        history: list[dict[str, str]] | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> str | None:
         if not llm_cfg or not llm_cfg.get("enabled"):
@@ -320,13 +321,17 @@ class LlmFallbackClient:
             "请用自然口语化的中文在 1-2 句话内（不超过 45 字）简短回应客户问题，并温和引导回到当前主题；"
             "禁止编造未确认的价格承诺，不要输出任何 Markdown 或序号。"
         )
+        messages: list[dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+        for turn in (history or [])[-6:]:
+            role = "assistant" if turn.get("role") == "assistant" else "user"
+            content = str(turn.get("content") or "").strip()
+            if content:
+                messages.append({"role": role, "content": content[:200]})
         user_prompt = f"当前主话术：{current_node_aiword}\n客户刚说：{user_text}\n请直接输出一句口语回复："
+        messages.append({"role": "user", "content": user_prompt})
         body: dict[str, Any] = {
             "model": model,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": messages,
             "max_tokens": 96,
             "temperature": 0.3,
             "stream": False,
@@ -584,6 +589,39 @@ async def synthesize_script_wav(
     return pcm16_to_wav_bytes(synth_placeholder_pcm16(clean, sample_rate=PCM_RATE), PCM_RATE, channels=1)
 
 
+def _flag_on(cfg: dict[str, Any], key: str) -> bool:
+    return str(cfg.get(key) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def tts_engine_status(
+    tts_cfg: dict[str, Any] | None,
+    asr_cfg: dict[str, Any] | None = None,
+    voice_code: str = "",
+) -> tuple[bool, str]:
+    """Whether real speech can be synthesized for a call.
+
+    The built-in placeholder is a soft tone, not speech, so a call that reaches a real person must never rely on it.
+    Returns (available, engine name or the reason it is not).
+    """
+    tts = tts_cfg or {}
+    if _flag_on(tts, "allowPlaceholderAudio"):
+        return True, "placeholder"
+    has_qianwen = bool(str(tts.get("qianwenApiKey") or "").strip())
+    has_aliyun = any(str((cfg or {}).get("aliyunAppKey") or "").strip() for cfg in (tts, asr_cfg))
+    if (voice_code or "").strip().lower().startswith("cosyvoice-"):
+        if has_qianwen:
+            return True, "qianwen"
+        return False, f"克隆音色「{voice_code}」需要通义千问 API Key"
+    if has_qianwen:
+        return True, "qianwen"
+    if has_aliyun:
+        return True, "aliyun"
+    return False, "阿里云语音合成 AppKey 与通义千问 API Key 均未填写"
+
+
+_placeholder_warned_at = 0.0
+
+
 async def synthesize_pcm16(
     text: str,
     tts_cfg: dict[str, Any],
@@ -591,8 +629,12 @@ async def synthesize_pcm16(
     http_client: httpx.AsyncClient | None = None,
     asr_cfg: dict[str, Any] | None = None,
     ref_audio: tuple[bytes, str, str] | None = None,
+    strict: bool = False,
 ) -> bytes:
-    """Synthesize spoken 8kHz s16le mono PCM via configured TTS priority chain, with local PCM fallback."""
+    """Synthesize spoken 8kHz s16le mono PCM via configured TTS priority chain, with local PCM fallback.
+
+    `strict` is for calls that reach a real person: when no engine can speak, raise instead of playing the placeholder tone.
+    """
     clean = (text or "").strip()
     if not clean:
         return b""
@@ -648,5 +690,16 @@ async def synthesize_pcm16(
             if pcm:
                 return pcm
 
+    if strict and not _flag_on(cfg, "allowPlaceholderAudio"):
+        raise RuntimeError("语音合成失败：TTS 引擎均不可用，已拒绝向真实通话播放占位音频")
+
     # Built-in pure-numpy PCM16 speech-cadence waveform fallback (always playable WAV in dev/offline)
+    global _placeholder_warned_at
+    now = time.monotonic()
+    if now - _placeholder_warned_at > 60.0:
+        _placeholder_warned_at = now
+        log.warning(
+            "No speech engine is configured (aliyunAppKey / qianwenApiKey empty): %d chars synthesized with the built-in placeholder tone",
+            len(clean),
+        )
     return synth_placeholder_pcm16(clean, sample_rate=PCM_RATE)
