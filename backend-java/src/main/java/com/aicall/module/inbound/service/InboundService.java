@@ -148,7 +148,7 @@ public class InboundService {
             route.setTransferTarget(transfer);
             route.setEnabled(enabled);
             routeMapper.updateById(route);
-            auditLogService.record(user.username(), "INBOUND_ROUTE_UPDATE", "inbound_route", String.valueOf(id),
+            auditLogService.record(user.tenantId(), user.username(), "INBOUND_ROUTE_UPDATE", "inbound_route", String.valueOf(id),
                     "更新呼入路由 " + callee);
         } else {
             route = new InboundRoute();
@@ -160,7 +160,7 @@ public class InboundService {
             route.setEnabled(enabled);
             route.setCreatedAt(LocalDateTime.now());
             routeMapper.insert(route);
-            auditLogService.record(user.username(), "INBOUND_ROUTE_CREATE", "inbound_route", String.valueOf(route.getId()),
+            auditLogService.record(user.tenantId(), user.username(), "INBOUND_ROUTE_CREATE", "inbound_route", String.valueOf(route.getId()),
                     "新增呼入路由 " + callee);
         }
 
@@ -181,7 +181,7 @@ public class InboundService {
             throw new BizException(404, "呼入路由不存在");
         }
         routeMapper.deleteById(id);
-        auditLogService.record(user.username(), "INBOUND_ROUTE_DELETE", "inbound_route", String.valueOf(id),
+        auditLogService.record(user.tenantId(), user.username(), "INBOUND_ROUTE_DELETE", "inbound_route", String.valueOf(id),
                 "删除呼入路由 " + r.getCalleePattern());
     }
 
@@ -296,7 +296,10 @@ public class InboundService {
                 return Map.of("accepted", false, "reason", "分机后缀跨租户冲突，请配置完整 wsExt");
             }
         }
-        Long tenantId = (matchedLine != null && matchedLine.getTenantId() != null) ? matchedLine.getTenantId() : 1L;
+        if (matchedLine == null || matchedLine.getTenantId() == null) {
+            return Map.of("accepted", false, "reason", "未匹配到已启用的接入线路，无法归属租户");
+        }
+        Long tenantId = matchedLine.getTenantId();
 
         // Chitu 11-09 outbound fallback: audiows meta.call_id is FreeSWITCH call_uuid which differs
         // from CRM /open/cti/dial callId; match ringing unattached chitu_ws outbound call by (ext, peer) first.
@@ -373,7 +376,7 @@ public class InboundService {
             return Map.of("accepted", false, "reason", "呼入路由话术尚未编译");
         }
 
-        Long ownerId = matchedLine != null && matchedLine.getOwnerUserId() != null ? matchedLine.getOwnerUserId() : 1L;
+        Long ownerId = matchedLine.getOwnerUserId();
         DialLead lead = new DialLead();
         lead.setPhone(cleanPeer);
         lead.setCustomerName("呼入客户");

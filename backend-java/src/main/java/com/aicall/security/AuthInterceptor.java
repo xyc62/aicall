@@ -1,7 +1,9 @@
 package com.aicall.security;
 
 import com.aicall.common.BizException;
+import com.aicall.module.admin.entity.SysTenant;
 import com.aicall.module.admin.entity.SysUser;
+import com.aicall.module.admin.service.TenantService;
 import com.aicall.module.admin.service.UserQueryService;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
@@ -18,15 +20,18 @@ import java.security.MessageDigest;
 public class AuthInterceptor implements HandlerInterceptor {
     private final SessionTokenService tokenService;
     private final UserQueryService userQueryService;
+    private final TenantService tenantService;
     private final String internalToken;
 
     public AuthInterceptor(
             SessionTokenService tokenService,
             UserQueryService userQueryService,
+            TenantService tenantService,
             @Value("${aicall.security.internal-token}") String internalToken
     ) {
         this.tokenService = tokenService;
         this.userQueryService = userQueryService;
+        this.tenantService = tenantService;
         this.internalToken = internalToken;
     }
 
@@ -66,16 +71,66 @@ public class AuthInterceptor implements HandlerInterceptor {
         if (resolved == null) {
             throw new BizException(401, "未登录或会话已过期");
         }
+        if (resolved.isSuperAdmin()) {
+            resolved = applySuperAdminTenantOverride(req, resolved);
+        } else {
+            SysTenant tenant = tenantService.findByIdCached(resolved.tenantId());
+            if (!tenantService.isTenantActive(tenant)) {
+                throw new BizException(403, "所属企业已停用或服务已到期，请联系平台管理员");
+            }
+        }
         AuthContext.set(req, resolved);
 
         if (handler instanceof HandlerMethod hm) {
+            boolean needSuperAdmin = hm.hasMethodAnnotation(RequireSuperAdmin.class)
+                    || hm.getBeanType().isAnnotationPresent(RequireSuperAdmin.class);
+            if (needSuperAdmin && !resolved.isSuperAdmin()) {
+                throw new BizException(403, "需要平台超级管理员权限");
+            }
             boolean needAdmin = hm.hasMethodAnnotation(RequireAdmin.class)
                     || hm.getBeanType().isAnnotationPresent(RequireAdmin.class);
             if (needAdmin && !resolved.isAdmin()) {
-                throw new BizException(403, "需要系统管理员权限");
+                throw new BizException(403, "需要管理员权限");
             }
         }
         return true;
+    }
+
+    /**
+     * Only ever called for a SUPER_ADMIN (see preHandle), so the query parameter below is out of reach for every
+     * other role.
+     */
+    private AuthUser applySuperAdminTenantOverride(HttpServletRequest req, AuthUser resolved) {
+        String rawTenantId = req.getHeader("X-Tenant-Id");
+        if ((rawTenantId == null || rawTenantId.isBlank())
+                && ("GET".equalsIgnoreCase(req.getMethod()) || "HEAD".equalsIgnoreCase(req.getMethod()))) {
+            // An <audio src>, a download link or a window opened by the browser cannot carry a custom header, so
+            // the same switch is accepted as a query parameter on safe read-only requests. The header always wins.
+            rawTenantId = req.getParameter("tenantId");
+        }
+        if (rawTenantId == null || rawTenantId.isBlank()) {
+            return resolved;
+        }
+        try {
+            long targetTenantId = Long.parseLong(rawTenantId.trim());
+            if (targetTenantId <= 0 || targetTenantId == resolved.tenantId()) {
+                return resolved;
+            }
+            SysTenant target = tenantService.findByIdCached(targetTenantId);
+            if (target == null) {
+                return resolved;
+            }
+            return new AuthUser(
+                    resolved.id(),
+                    targetTenantId,
+                    resolved.username(),
+                    resolved.displayName(),
+                    resolved.role(),
+                    resolved.seatNumber()
+            );
+        } catch (NumberFormatException ignored) {
+            return resolved;
+        }
     }
 
     private AuthUser resolveUser(HttpServletRequest req) {

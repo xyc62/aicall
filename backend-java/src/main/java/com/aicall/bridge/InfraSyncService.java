@@ -131,6 +131,7 @@ public class InfraSyncService {
         boolean flag = r.getEnabled() != null && r.getEnabled() == 1;
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", r.getId());
+        m.put("tenantId", r.getTenantId() == null ? 1L : r.getTenantId());
         m.put("ruleType", r.getRuleType());
         m.put("code", r.getCode());
         m.put("name", r.getName());

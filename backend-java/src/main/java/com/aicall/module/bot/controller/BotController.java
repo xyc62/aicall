@@ -2,6 +2,7 @@ package com.aicall.module.bot.controller;
 
 import com.aicall.bridge.VoiceRuntimeClient;
 import com.aicall.common.R;
+import com.aicall.module.admin.service.DialogueKeywordService;
 import com.aicall.module.admin.service.VoiceProfileService;
 import com.aicall.module.bot.service.BotScriptService;
 import com.aicall.security.AuthContext;
@@ -21,10 +22,22 @@ import java.util.Map;
 public class BotController {
     private final BotScriptService botService;
     private final VoiceProfileService voiceProfileService;
+    private final DialogueKeywordService dialogueKeywordService;
 
-    public BotController(BotScriptService botService, VoiceProfileService voiceProfileService) {
+    public BotController(
+            BotScriptService botService,
+            VoiceProfileService voiceProfileService,
+            DialogueKeywordService dialogueKeywordService
+    ) {
         this.botService = botService;
         this.voiceProfileService = voiceProfileService;
+        this.dialogueKeywordService = dialogueKeywordService;
+    }
+
+    /** The shared 肯定 / 否定 / 拒绝 words, read-only, for whoever configures script branches. */
+    @GetMapping("/system-keywords")
+    public R<Map<String, Object>> systemKeywords() {
+        return R.ok(dialogueKeywordService.current());
     }
 
     @GetMapping("/groups")
@@ -85,6 +98,16 @@ public class BotController {
     @PostMapping("/scripts/{id}/publish")
     public R<Map<String, Object>> publishScript(@PathVariable Long id, HttpServletRequest req) {
         return R.ok(botService.compileAndReload(AuthContext.get(req), id, true));
+    }
+
+    @GetMapping("/scripts/{id}/export")
+    public R<Map<String, Object>> exportScript(@PathVariable Long id, HttpServletRequest req) {
+        return R.ok(botService.exportScript(AuthContext.get(req), id));
+    }
+
+    @PostMapping("/scripts/import")
+    public R<Map<String, Object>> importScript(@RequestBody Map<String, Object> body, HttpServletRequest req) {
+        return R.ok(botService.importScript(AuthContext.get(req), body == null ? Map.of() : body));
     }
 
     @DeleteMapping("/scripts/{id}")

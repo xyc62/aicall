@@ -8,9 +8,10 @@ import com.aicall.common.BizException;
 import com.aicall.common.R;
 import com.aicall.common.SecretCryptoService;
 import com.aicall.module.admin.service.AuditLogService;
+import com.aicall.module.admin.service.DialogueKeywordService;
 import com.aicall.module.admin.service.SystemConfigService;
 import com.aicall.security.AuthContext;
-import com.aicall.security.RequireAdmin;
+import com.aicall.security.RequireSuperAdmin;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.*;
 
@@ -19,7 +20,7 @@ import java.util.*;
 
 @RestController
 @RequestMapping("/api/v1/admin")
-@RequireAdmin
+@RequireSuperAdmin
 public class AdminConfigController {
     private static final Set<String> VALID_HEALTH_TARGETS = Set.of("asr", "tts", "llm", "bge", "clone", "cti");
     private static final Set<String> URL_FIELDS = Set.of(
@@ -69,6 +70,10 @@ public class AdminConfigController {
             @RequestBody Map<String, Object> body,
             HttpServletRequest httpReq
     ) {
+        if (DialogueKeywordService.SECTION.equals(section)) {
+            // The lists have rules of their own (length, count); the generic merge would save around them
+            throw new BizException(422, "系统关键词有单独的校验，请通过「对话策略 · 系统关键词」维护");
+        }
         if (body != null) {
             for (String urlKey : URL_FIELDS) {
                 if (body.containsKey(urlKey)) {

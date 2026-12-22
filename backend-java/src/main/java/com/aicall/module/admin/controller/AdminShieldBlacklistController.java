@@ -9,7 +9,9 @@ import com.aicall.module.admin.mapper.CallBlacklistMapper;
 import com.aicall.module.admin.mapper.ShieldRuleMapper;
 import com.aicall.module.admin.service.AuditLogService;
 import com.aicall.security.AuthContext;
+import com.aicall.security.AuthUser;
 import com.aicall.security.RequireAdmin;
+import com.aicall.security.RequireSuperAdmin;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -70,21 +72,21 @@ public class AdminShieldBlacklistController {
     // ── 天盾拦截配置 ────────────────────────────────────────────────────
 
     @GetMapping("/shield")
-    public R<Map<String, Object>> getShieldConfig() {
-        List<ShieldRule> rules = shieldMapper.selectList(
-                new LambdaQueryWrapper<ShieldRule>().orderByAsc(ShieldRule::getId));
-        List<Map<String, Object>> sysCategories = new ArrayList<>();
-        List<String> customWords = new ArrayList<>();
-        boolean autoBlacklistEnabled = true;
+    public R<Map<String, Object>> getShieldConfig(HttpServletRequest httpReq) {
+        AuthUser actor = AuthContext.get(httpReq);
+        List<ShieldRule> sysRules = shieldMapper.selectList(
+                new LambdaQueryWrapper<ShieldRule>()
+                        .eq(ShieldRule::getRuleType, "system_cat")
+                        .orderByAsc(ShieldRule::getId));
+        ShieldRule customRow = shieldMapper.selectOne(
+                new LambdaQueryWrapper<ShieldRule>()
+                        .eq(ShieldRule::getRuleType, "custom_words")
+                        .eq(ShieldRule::getTenantId, actor.tenantId()));
 
-        for (ShieldRule r : rules) {
-            if ("system_cat".equals(r.getRuleType())) {
-                sysCategories.add(toCategoryView(r));
-            } else if ("custom_words".equals(r.getRuleType())) {
-                customWords = parseWords(r.getWordsJson());
-                autoBlacklistEnabled = r.getEnabled() != null && r.getEnabled() == 1;
-            }
-        }
+        List<Map<String, Object>> sysCategories = sysRules.stream().map(this::toCategoryView).toList();
+        List<String> customWords = customRow == null ? List.of() : parseWords(customRow.getWordsJson());
+        boolean autoBlacklistEnabled = customRow == null || (customRow.getEnabled() != null && customRow.getEnabled() == 1);
+
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("sysCategories", sysCategories);
         out.put("customWords", customWords);
@@ -93,6 +95,7 @@ public class AdminShieldBlacklistController {
     }
 
     @PutMapping("/shield/categories/{id}/toggle")
+    @RequireSuperAdmin
     public R<Map<String, Object>> toggleCategory(
             @PathVariable Long id,
             @RequestBody ShieldToggleReq req,
@@ -106,23 +109,28 @@ public class AdminShieldBlacklistController {
         r.setUpdatedAt(LocalDateTime.now());
         shieldMapper.updateById(r);
         infraSyncService.syncAll();
-        auditLogService.record(AuthContext.get(httpReq).username(), "SHIELD_TOGGLE", "shield",
+        auditLogService.record(1L, AuthContext.get(httpReq).username(), "SHIELD_TOGGLE", "shield",
                 String.valueOf(id), (req.enabled() ? "启用" : "停用") + "天盾词库：" + r.getName());
         return R.ok(toCategoryView(r));
     }
 
+    // The custom words and the auto-blacklist switch belong to the whole tenant (every line of it hangs up on
+    // them), so they are written by the platform super admin and the tenant admin only; an agent reads them
     @PutMapping("/shield/custom-words")
+    @RequireAdmin
     public R<Map<String, Object>> saveCustomWords(@RequestBody CustomWordsReq req, HttpServletRequest httpReq) {
+        AuthUser actor = AuthContext.get(httpReq);
         List<String> cleaned = cleanWords(req.words());
         ShieldRule row = shieldMapper.selectOne(new LambdaQueryWrapper<ShieldRule>()
-                .eq(ShieldRule::getRuleType, "custom_words"));
+                .eq(ShieldRule::getRuleType, "custom_words")
+                .eq(ShieldRule::getTenantId, actor.tenantId()));
         if (row == null) {
             row = new ShieldRule();
-            row.setTenantId(1L);
+            row.setTenantId(actor.tenantId());
             row.setRuleType("custom_words");
-            row.setCode("tenant_custom");
+            row.setCode("tenant_custom_" + actor.tenantId());
             row.setName("专属拦截词库");
-            row.setSummary("本账号自定义拦截关键词");
+            row.setSummary("本企业自定义拦截关键词");
             row.setEnabled(req.autoBlacklistEnabled() == null || req.autoBlacklistEnabled() ? 1 : 0);
             row.setJoinGlobalPool(0);
             row.setMatchValidDays(30);
@@ -138,7 +146,7 @@ public class AdminShieldBlacklistController {
             shieldMapper.updateById(row);
         }
         infraSyncService.syncAll();
-        auditLogService.record(AuthContext.get(httpReq).username(), "SHIELD_CUSTOM_WORDS", "shield",
+        auditLogService.record(actor.tenantId(), actor.username(), "SHIELD_CUSTOM_WORDS", "shield",
                 String.valueOf(row.getId()), "更新专属拦截词（" + cleaned.size() + " 条）");
         return R.ok(Map.of(
                 "customWords", cleaned,
@@ -147,7 +155,7 @@ public class AdminShieldBlacklistController {
     }
 
     @PostMapping("/admin/shield/categories")
-    @RequireAdmin
+    @RequireSuperAdmin
     public R<Map<String, Object>> createCategory(@RequestBody ShieldCatReq req, HttpServletRequest httpReq) {
         if (req.name() == null || req.name().isBlank()) {
             throw new BizException(422, "词库分类名称不能为空");
@@ -167,13 +175,13 @@ public class AdminShieldBlacklistController {
         shieldMapper.insert(r);
 
         infraSyncService.syncAll();
-        auditLogService.record(AuthContext.get(httpReq).username(), "SHIELD_CAT_CREATE", "shield",
+        auditLogService.record(1L, AuthContext.get(httpReq).username(), "SHIELD_CAT_CREATE", "shield",
                 String.valueOf(r.getId()), "新增系统词库：" + r.getName());
         return R.ok(toCategoryView(r));
     }
 
     @PutMapping("/admin/shield/categories/{id}")
-    @RequireAdmin
+    @RequireSuperAdmin
     public R<Map<String, Object>> updateCategory(
             @PathVariable Long id,
             @RequestBody ShieldCatReq req,
@@ -193,13 +201,13 @@ public class AdminShieldBlacklistController {
         shieldMapper.updateById(r);
 
         infraSyncService.syncAll();
-        auditLogService.record(AuthContext.get(httpReq).username(), "SHIELD_CAT_UPDATE", "shield",
+        auditLogService.record(1L, AuthContext.get(httpReq).username(), "SHIELD_CAT_UPDATE", "shield",
                 String.valueOf(id), "更新系统词库：" + r.getName());
         return R.ok(toCategoryView(r));
     }
 
     @DeleteMapping("/admin/shield/categories/{id}")
-    @RequireAdmin
+    @RequireSuperAdmin
     public R<Void> deleteCategory(@PathVariable Long id, HttpServletRequest httpReq) {
         ShieldRule r = shieldMapper.selectById(id);
         if (r == null || !"system_cat".equals(r.getRuleType())) {
@@ -207,7 +215,7 @@ public class AdminShieldBlacklistController {
         }
         shieldMapper.deleteById(id);
         infraSyncService.syncAll();
-        auditLogService.record(AuthContext.get(httpReq).username(), "SHIELD_CAT_DELETE", "shield",
+        auditLogService.record(1L, AuthContext.get(httpReq).username(), "SHIELD_CAT_DELETE", "shield",
                 String.valueOf(id), "删除系统词库：" + r.getName());
         return R.ok();
     }
@@ -218,10 +226,16 @@ public class AdminShieldBlacklistController {
     public R<List<Map<String, Object>>> listBlacklist(
             @RequestParam(defaultValue = "") String q,
             @RequestParam(defaultValue = "") String source,
-            @RequestParam(required = false) Boolean isGlobal
+            @RequestParam(required = false) Boolean isGlobal,
+            HttpServletRequest httpReq
     ) {
+        AuthUser actor = AuthContext.get(httpReq);
         LambdaQueryWrapper<CallBlacklist> qw = new LambdaQueryWrapper<CallBlacklist>()
                 .orderByDesc(CallBlacklist::getId);
+        if (!actor.isSuperAdmin()) {
+            qw.and(w -> w.eq(CallBlacklist::getTenantId, actor.tenantId())
+                    .or().eq(CallBlacklist::getIsGlobal, 1));
+        }
         if (q != null && !q.isBlank()) {
             String trimmed = q.trim();
             qw.and(w -> w.like(CallBlacklist::getPhone, trimmed).or().like(CallBlacklist::getReason, trimmed));
@@ -241,18 +255,21 @@ public class AdminShieldBlacklistController {
     public R<List<Map<String, Object>>> adminListBlacklist(
             @RequestParam(defaultValue = "") String q,
             @RequestParam(defaultValue = "") String source,
-            @RequestParam(required = false) Boolean isGlobal
+            @RequestParam(required = false) Boolean isGlobal,
+            HttpServletRequest httpReq
     ) {
-        return listBlacklist(q, source, isGlobal);
+        return listBlacklist(q, source, isGlobal, httpReq);
     }
 
     @PostMapping("/admin/blacklist")
     @RequireAdmin
     public R<Map<String, Object>> addBlacklist(@Valid @RequestBody BlacklistAddReq req, HttpServletRequest httpReq) {
+        AuthUser actor = AuthContext.get(httpReq);
         String[] parts = req.phones().split("[\\r\\n,，;；\\s]+");
         List<String> added = new ArrayList<>();
         List<String> skipped = new ArrayList<>();
-        boolean global = Boolean.TRUE.equals(req.isGlobal());
+        boolean global = actor.isSuperAdmin() && Boolean.TRUE.equals(req.isGlobal());
+        Long targetTenantId = global ? 1L : actor.tenantId();
         LocalDateTime expireAt = (req.validDays() != null && req.validDays() > 0)
                 ? LocalDateTime.now().plusDays(req.validDays())
                 : null;
@@ -261,14 +278,21 @@ public class AdminShieldBlacklistController {
         for (String raw : parts) {
             String phone = PHONE_CLEAN_RE.matcher(raw == null ? "" : raw.trim()).replaceAll("");
             if (phone.length() < 5 || phone.length() > 20) continue;
-            boolean exists = blacklistMapper.selectCount(new LambdaQueryWrapper<CallBlacklist>()
-                    .eq(CallBlacklist::getPhone, phone)) > 0;
+            LambdaQueryWrapper<CallBlacklist> dupQw = new LambdaQueryWrapper<CallBlacklist>()
+                    .eq(CallBlacklist::getPhone, phone);
+            if (!global) {
+                dupQw.and(w -> w.eq(CallBlacklist::getTenantId, targetTenantId)
+                        .or().eq(CallBlacklist::getIsGlobal, 1));
+            } else {
+                dupQw.eq(CallBlacklist::getIsGlobal, 1);
+            }
+            boolean exists = blacklistMapper.selectCount(dupQw) > 0;
             if (exists) {
                 skipped.add(phone);
                 continue;
             }
             CallBlacklist item = new CallBlacklist();
-            item.setTenantId(1L);
+            item.setTenantId(targetTenantId);
             item.setPhone(phone);
             item.setSource("manual");
             item.setIsGlobal(global ? 1 : 0);
@@ -282,7 +306,7 @@ public class AdminShieldBlacklistController {
             throw new BizException(422, "请输入至少一个有效号码（5-20 位数字）");
         }
         infraSyncService.syncAll();
-        auditLogService.record(AuthContext.get(httpReq).username(), "BLACKLIST_ADD", "blacklist",
+        auditLogService.record(targetTenantId, actor.username(), "BLACKLIST_ADD", "blacklist",
                 String.valueOf(added.size()), "批量加黑 " + added.size() + " 条（重复跳过 " + skipped.size() + " 条）");
         return R.ok(Map.of("addedCount", added.size(), "skippedCount", skipped.size(), "added", added));
     }
@@ -290,11 +314,18 @@ public class AdminShieldBlacklistController {
     @DeleteMapping("/admin/blacklist/{id}")
     @RequireAdmin
     public R<Void> deleteBlacklist(@PathVariable Long id, HttpServletRequest httpReq) {
+        AuthUser actor = AuthContext.get(httpReq);
         CallBlacklist item = blacklistMapper.selectById(id);
         if (item == null) throw new BizException(404, "黑名单记录不存在");
+        if (!actor.isSuperAdmin()) {
+            if ((item.getIsGlobal() != null && item.getIsGlobal() == 1)
+                    || !Objects.equals(item.getTenantId(), actor.tenantId())) {
+                throw new BizException(403, "无权删除平台全局或其他企业的黑名单记录");
+            }
+        }
         blacklistMapper.deleteById(id);
         infraSyncService.syncAll();
-        auditLogService.record(AuthContext.get(httpReq).username(), "BLACKLIST_DELETE", "blacklist",
+        auditLogService.record(item.getTenantId(), actor.username(), "BLACKLIST_DELETE", "blacklist",
                 String.valueOf(id), "移出黑名单：" + item.getPhone());
         return R.ok();
     }
@@ -316,6 +347,7 @@ public class AdminShieldBlacklistController {
     private Map<String, Object> toBlacklistView(CallBlacklist b) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", b.getId());
+        m.put("tenantId", b.getTenantId());
         m.put("phone", b.getPhone());
         m.put("source", b.getSource());
         m.put("isGlobal", b.getIsGlobal() != null && b.getIsGlobal() == 1);

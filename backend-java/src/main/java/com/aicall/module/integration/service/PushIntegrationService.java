@@ -5,6 +5,7 @@ import com.aicall.common.SecretCryptoService;
 import com.aicall.module.admin.entity.SysUser;
 import com.aicall.module.admin.mapper.SysUserMapper;
 import com.aicall.module.admin.service.AuditLogService;
+import com.aicall.module.admin.service.TenantService;
 import com.aicall.module.integration.entity.PushDeliveryLog;
 import com.aicall.module.integration.entity.UserPushConfig;
 import com.aicall.module.integration.mapper.PushDeliveryLogMapper;
@@ -18,6 +19,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -35,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.*;
@@ -55,6 +58,8 @@ public class PushIntegrationService {
 
     private static final int MAX_LOG_PREVIEW = 900;
     private static final int MAX_RESPONSE_BYTES = 64 * 1024;
+    // Roles whose reverse-callback token may mark any call of the tenant; everybody else only their own calls
+    private static final Set<String> CALLBACK_ADMIN_ROLES = Set.of("SUPER_ADMIN", "TENANT_ADMIN", "ADMIN");
     private static final Pattern DANGEROUS_REGEX = Pattern.compile(
             "(\\\\[1-9])|(\\(\\?[<=!])|(\\([^)]*[+*][^)]*\\)[+*{])|(\\{\\d{3,})"
     );
@@ -93,6 +98,7 @@ public class PushIntegrationService {
     private final AuditLogService auditLogService;
     private final ObjectMapper objectMapper;
     private final JdbcTemplate jdbcTemplate;
+    private final TenantService tenantService;
 
     public PushIntegrationService(
             UserPushConfigMapper configMapper,
@@ -101,7 +107,8 @@ public class PushIntegrationService {
             SecretCryptoService crypto,
             AuditLogService auditLogService,
             ObjectMapper objectMapper,
-            JdbcTemplate jdbcTemplate
+            JdbcTemplate jdbcTemplate,
+            TenantService tenantService
     ) {
         this.configMapper = configMapper;
         this.logMapper = logMapper;
@@ -110,6 +117,7 @@ public class PushIntegrationService {
         this.auditLogService = auditLogService;
         this.objectMapper = objectMapper;
         this.jdbcTemplate = jdbcTemplate;
+        this.tenantService = tenantService;
     }
 
     @Transactional
@@ -185,7 +193,7 @@ public class PushIntegrationService {
             configMapper.updateById(existingRow);
         }
 
-        auditLogService.record(user.username(), "PUSH_CONFIG_UPDATE", "push_config", section,
+        auditLogService.record(user.tenantId(), user.username(), "PUSH_CONFIG_UPDATE", "push_config", section,
                 "更新对接与推送配置分节 " + section);
         Map<String, Object> out = getSectionMasked(user, section);
         if ("webhook".equals(section)) {
@@ -220,7 +228,7 @@ public class PushIntegrationService {
             row.setUpdatedAt(LocalDateTime.now());
             configMapper.updateById(row);
         }
-        auditLogService.record(user.username(), "VALID_PHONE_TOKEN_ROTATE", "push_config", "webhook",
+        auditLogService.record(user.tenantId(), user.username(), "VALID_PHONE_TOKEN_ROTATE", "push_config", "webhook",
                 "重置设为有效客户反向回调 Token");
         return newToken;
     }
@@ -409,6 +417,11 @@ public class PushIntegrationService {
         if (owner == null || owner.getEnabled() == null || owner.getEnabled() == 0) {
             throw new BizException(401, "关联账号已禁用，回调令牌已失效");
         }
+        // This path has no session, so the interceptor's tenant check never runs: an enterprise that is suspended or
+        // past its expiry loses its callbacks together with its logins
+        if (!tenantService.isTenantActive(tenantService.findByIdCached(cfg.getTenantId()))) {
+            throw new BizException(401, "所属企业已停用或到期，回调令牌已失效");
+        }
 
         String rawPhone = body == null ? "" : str(body.get("phone"));
         String phone = rawPhone.replaceAll("[^0-9+]", "");
@@ -419,7 +432,8 @@ public class PushIntegrationService {
 
         // P0 Guard: Scope UPDATE strictly to owner_user_id (non-admin cannot modify other users' records)
         int updated;
-        if ("ADMIN".equalsIgnoreCase(owner.getRole())) {
+        String ownerRole = owner.getRole() == null ? "" : owner.getRole().trim().toUpperCase(Locale.ROOT);
+        if (CALLBACK_ADMIN_ROLES.contains(ownerRole)) {
             if (!callUuid.isEmpty()) {
                 updated = jdbcTemplate.update(
                         "UPDATE call_record SET marked_valid = 1 WHERE tenant_id = ? AND call_uuid = ?",
@@ -469,6 +483,11 @@ public class PushIntegrationService {
             String grade
     ) {
         if (tenantId == null || ownerUserId == null || callPayload == null) return;
+        SysUser owner = userMapper.selectById(ownerUserId);
+        if (owner == null || !Objects.equals(owner.getTenantId(), tenantId)) {
+            log.warn("Skipped post-call push: owner user {} does not belong to tenant {}", ownerUserId, tenantId);
+            return;
+        }
         Map<String, Object> safePayload = new LinkedHashMap<>(callPayload);
         asyncPushPool.execute(() -> {
             try {
@@ -489,6 +508,11 @@ public class PushIntegrationService {
      */
     public void dispatchCrmMoveAsync(Long tenantId, Long ownerUserId, Map<String, Object> crmPayload) {
         if (tenantId == null || ownerUserId == null || crmPayload == null) return;
+        SysUser owner = userMapper.selectById(ownerUserId);
+        if (owner == null || !Objects.equals(owner.getTenantId(), tenantId)) {
+            log.warn("Skipped CRM move push: owner user {} does not belong to tenant {}", ownerUserId, tenantId);
+            return;
+        }
         Map<String, Object> safePayload = new LinkedHashMap<>(crmPayload);
         asyncPushPool.execute(() -> {
             try {
@@ -516,6 +540,10 @@ public class PushIntegrationService {
             return;
         }
         List<String> intentGrades = asStringList(cfg.get("intentGrades"));
+        if (intentGrades.isEmpty()) {
+            Map<String, Object> pushCfg = getDecryptedSection(ownerUserId, "push");
+            intentGrades = asStringList(pushCfg.get("intentGrades"));
+        }
         if (!intentGrades.isEmpty() && !matchesGradeList(intentGrades, grade)) {
             return;
         }
@@ -532,8 +560,22 @@ public class PushIntegrationService {
         String corpId = str(cfg.get("corpId"));
         String corpSecret = str(cfg.get("corpSecret"));
         String agentId = str(cfg.get("agentId"));
-        if (corpId.isEmpty() || corpSecret.isEmpty() || agentId.isEmpty()) return;
-        if (!matchesGradeList(asStringList(cfg.get("intentGrades")), grade)) return;
+        if (corpId.isEmpty() || corpSecret.isEmpty()) return;
+        List<String> wecomGrades = asStringList(cfg.get("intentGrades"));
+        if (wecomGrades.isEmpty()) {
+            Map<String, Object> pushCfg = getDecryptedSection(ownerUserId, "push");
+            wecomGrades = asStringList(pushCfg.get("intentGrades"));
+        }
+        if (!matchesGradeList(wecomGrades, grade)) return;
+        if (agentId.isEmpty()) {
+            // WeCom is switched on and can be saved like this (with at least two members), but no app message
+            // leaves without the app id: leave the reason in the delivery log instead of a silence
+            saveDeliveryLog(tenantId, ownerUserId, "wecom", "WECOM_INTENT_PUSH",
+                    "https://qyapi.weixin.qq.com/cgi-bin/message/send", 0, false, 0,
+                    truncate(toJson(payload), 2500),
+                    "未配置企业微信应用 ID (agentId)，无法发送应用消息");
+            return;
+        }
 
         long startMs = System.currentTimeMillis();
         int status = 0;
@@ -974,39 +1016,79 @@ public class PushIntegrationService {
         return out;
     }
 
+    @Scheduled(cron = "0 30 3 * * *")
+    public void cleanupExpiredDeliveryLogs() {
+        try {
+            int todayDow = LocalDate.now().getDayOfWeek().getValue(); // 1 (Mon) .. 7 (Sun)
+            LocalDateTime cutoff = LocalDateTime.now().minusDays(30);
+            List<UserPushConfig> moreRows = configMapper.selectList(new LambdaQueryWrapper<UserPushConfig>()
+                    .eq(UserPushConfig::getSection, "more"));
+            for (UserPushConfig row : moreRows) {
+                if (row.getUserId() == null) continue;
+                Map<String, Object> cfg = parseMap(row.getPayloadJson());
+                List<Integer> cleanupDays = sanitizeCleanupDays(cfg.get("cleanupDays"));
+                if (!cleanupDays.isEmpty() && cleanupDays.contains(todayDow)) {
+                    jdbcTemplate.update("DELETE FROM push_delivery_log WHERE user_id = ? AND created_at < ?",
+                            row.getUserId(), cutoff);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Scheduled cleanup of push_delivery_log failed: {}", e.getMessage());
+        }
+    }
+
     private Map<String, Object> buildSampleWebhookPayload(AuthUser user, String normType) {
         long now = System.currentTimeMillis();
+        LocalDateTime nowDt = LocalDateTime.now();
         if ("crm_move".equals(normType)) {
             Map<String, Object> member = new LinkedHashMap<>();
+            member.put("id", 0L);
             member.put("mobile", "13800138000");
             member.put("name", "张先生(测试)");
             member.put("grade", "A类(较强)");
-            member.put("conversationtime", 54);
-            member.put("dailtime", now - 60_000L);
-            member.put("description", "测试推送：客户询问本科升学费用并同意添加企业微信");
-            member.put("touchPhoneId", "TEST-" + now);
-            return Map.of("action", "CRM_MOVE_NOTIFY", "member_info", member);
+            Map<String, Object> crmPayload = new LinkedHashMap<>();
+            crmPayload.put("action", "CRM_MOVE_NOTIFY");
+            crmPayload.put("moveType", "CLAIM_FROM_SEA");
+            crmPayload.put("customerId", 0L);
+            crmPayload.put("customerName", "张先生(测试)");
+            crmPayload.put("phone", "13800138000");
+            crmPayload.put("grade", "A类(较强)");
+            crmPayload.put("member_info", member);
+            crmPayload.put("operator", user.username());
+            crmPayload.put("reason", "测试推送：公海客户流转事件校验");
+            crmPayload.put("occurredAt", nowDt.toString());
+            return crmPayload;
         }
+        String sampleUuid = "test-call-" + now;
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("action", "USER_PHONE_FINISH_NOTIFY");
-        payload.put("uuid", "test-call-" + now);
+        payload.put("uuid", sampleUuid);
+        payload.put("callUuid", sampleUuid);
+        payload.put("direction", "outbound");
         payload.put("userId", user.id());
         payload.put("username", user.username());
         payload.put("phone", "13800138000");
         payload.put("name", "张先生(测试)");
-        payload.put("intention", 2);
+        payload.put("customerName", "张先生(测试)");
+        payload.put("scriptName", "春季升学规划顾问(测试)");
+        payload.put("taskName", "测试外呼任务");
+        payload.put("intention", 9);
         payload.put("grade", "A类(较强)");
-        payload.put("llmAssistantGrade", "A");
-        payload.put("llmAssistantOut", "客户对春季升学规划有明确意向，约定今晚 19:30 回访");
         payload.put("dialtime", now - 65_000L);
         payload.put("connectedTime", now - 58_000L);
         payload.put("hanguptime", now - 4_000L);
         payload.put("conversationtime", 54);
+        payload.put("durationSec", 54);
         payload.put("talkRoundCount", 4);
+        payload.put("rounds", 4);
+        payload.put("markedValid", true);
+        payload.put("remark", "客户对春季升学规划有明确意向，约定今晚 19:30 回访");
+        payload.put("endReason", "正常挂断");
         payload.put("hangupParty", "callee");
+        payload.put("endedAt", nowDt.toString());
         payload.put("chatList", List.of(
-                Map.of("khtype", 0, "khcontent", "您好，这里是智能升学规划顾问，请问高三选科资料需要发您一份吗？", "inserttime", now - 56_000L),
-                Map.of("khtype", 1, "khcontent", "可以的，发我微信吧，顺便发一下收费标准。", "inserttime", now - 48_000L)
+                Map.of("role", "ai", "text", "您好，这里是智能升学规划顾问，请问高三选科资料需要发您一份吗？", "time", "19:20:02", "node", "开场白", "hasAudio", true, "isLlm", false),
+                Map.of("role", "user", "text", "可以的，发我微信吧，顺便发一下收费标准。", "time", "19:20:10", "node", "", "hasAudio", false, "isLlm", false)
         ));
         return payload;
     }

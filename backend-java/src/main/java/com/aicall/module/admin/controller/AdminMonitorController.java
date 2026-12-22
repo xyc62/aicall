@@ -10,8 +10,12 @@ import com.aicall.module.admin.mapper.SipLineMapper;
 import com.aicall.module.admin.mapper.SysUserMapper;
 import com.aicall.module.admin.mapper.VoiceProfileMapper;
 import com.aicall.module.admin.service.AuditLogService;
+import com.aicall.security.AuthContext;
+import com.aicall.security.AuthUser;
 import com.aicall.security.RequireAdmin;
+import com.aicall.security.RequireSuperAdmin;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -46,6 +50,7 @@ public class AdminMonitorController {
     }
 
     @GetMapping("/monitor/overview")
+    @RequireSuperAdmin
     public R<Map<String, Object>> overview() {
         long totalUsers = userMapper.selectCount(null);
         long activeUsers = userMapper.selectCount(new LambdaQueryWrapper<SysUser>().eq(SysUser::getEnabled, 1));
@@ -69,7 +74,11 @@ public class AdminMonitorController {
     }
 
     @GetMapping("/audit-logs")
-    public R<List<SysAuditLog>> auditLogs(@RequestParam(defaultValue = "50") int limit) {
-        return R.ok(auditLogService.recent(limit));
+    public R<List<SysAuditLog>> auditLogs(@RequestParam(defaultValue = "50") int limit, HttpServletRequest req) {
+        AuthUser actor = AuthContext.get(req);
+        if (actor.isSuperAdmin()) {
+            return R.ok(auditLogService.recent(limit));
+        }
+        return R.ok(auditLogService.recentByTenant(actor.tenantId(), limit));
     }
 }

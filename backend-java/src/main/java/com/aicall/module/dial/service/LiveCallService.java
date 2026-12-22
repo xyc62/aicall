@@ -142,6 +142,14 @@ public class LiveCallService {
         public final LinkedHashSet<String> seenEventIds = new LinkedHashSet<>();
     }
 
+    /** Collapse any stored dial mode onto the three supported values; anything unknown is treated as simulation. */
+    public static String normalizeDialMode(String dialMode) {
+        String mode = dialMode == null ? "" : dialMode.trim();
+        if ("chitu_ws".equalsIgnoreCase(mode)) return "chitu_ws";
+        if ("sip_rtp".equalsIgnoreCase(mode)) return "sip_rtp";
+        return "sim";
+    }
+
     public int countActiveCallsForTask(Long taskId) {
         return (int) liveCalls.values().stream()
                 .filter(c -> Objects.equals(c.taskId, taskId) && c.intention != 9)
@@ -330,8 +338,7 @@ public class LiveCallService {
     ) {
         evictOldEndedCalls();
         String normDir = "inbound".equalsIgnoreCase(direction) ? "inbound" : "outbound";
-        String safeMode = "chitu_ws".equalsIgnoreCase(dialMode) ? "chitu_ws"
-                : ("sip_rtp".equalsIgnoreCase(dialMode) ? "sip_rtp" : "sim");
+        String safeMode = normalizeDialMode(dialMode);
         String safeExt = truncate(externalCallId == null ? "" : externalCallId.trim(), 64);
         LiveCallState st = new LiveCallState();
         st.uuid = callUuid;
@@ -392,8 +399,7 @@ public class LiveCallService {
 
     public void bindExternalCallId(LiveCallState st, String dialMode, String externalCallId) {
         if (st == null) return;
-        String safeMode = "chitu_ws".equalsIgnoreCase(dialMode) ? "chitu_ws"
-                : ("sip_rtp".equalsIgnoreCase(dialMode) ? "sip_rtp" : "sim");
+        String safeMode = normalizeDialMode(dialMode);
         String safeExt = truncate(externalCallId == null ? "" : externalCallId.trim(), 64);
         synchronized (st) {
             st.dialMode = safeMode;
@@ -413,8 +419,7 @@ public class LiveCallService {
      */
     public void addExternalAlias(LiveCallState st, String dialMode, String aliasCallId) {
         if (st == null) return;
-        String safeMode = "chitu_ws".equalsIgnoreCase(dialMode) ? "chitu_ws"
-                : ("sip_rtp".equalsIgnoreCase(dialMode) ? "sip_rtp" : "sim");
+        String safeMode = normalizeDialMode(dialMode);
         String safeAlias = truncate(aliasCallId == null ? "" : aliasCallId.trim(), 64);
         boolean shouldPersistPrimary = false;
         synchronized (st) {
@@ -595,10 +600,11 @@ public class LiveCallService {
         int aiCapacity = enabledLines.stream()
                 .mapToInt(l -> l.getConcurrencyLimit() == null ? 1 : l.getConcurrencyLimit())
                 .sum();
-        String sipExt = enabledLines.stream()
-                .map(l -> l.getWsExt() != null && !l.getWsExt().isBlank() ? l.getWsExt() : l.getUsername())
-                .filter(s -> s != null && !s.isBlank())
-                .findFirst().orElse("8001");
+        // Only a real dial mode reaches the PSTN; sim lines never leave the platform, so they cannot count as online
+        List<SipLine> realLines = enabledLines.stream()
+                .filter(l -> !"sim".equals(normalizeDialMode(l.getDialMode())))
+                .toList();
+        String sipExt = firstLineExt(realLines.isEmpty() ? enabledLines : realLines);
 
         long callingCount = visible.stream().filter(c -> c.intention != 9).count();
         long talkingCount = visible.stream().filter(c -> c.intention == 2).count();
@@ -615,14 +621,35 @@ public class LiveCallService {
         overview.put("connectRate", Math.min(100.0, connectRate));
         overview.put("aiNum", Math.max(1, aiCapacity));
         overview.put("taskNum", runningTasks);
-        overview.put("sipOnline", !enabledLines.isEmpty());
+        overview.put("sipOnline", !realLines.isEmpty());
         overview.put("sipExt", sipExt);
+        overview.put("lines", enabledLines.stream().map(this::toLineOption).toList());
         overview.put("wsClients", wsHandler.activeClientCount(user.tenantId(), user.id(), user.isAdmin()));
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("overview", overview);
         out.put("calls", visible.stream().map(this::toCallView).toList());
         return out;
+    }
+
+    private static String firstLineExt(List<SipLine> lines) {
+        return lines.stream()
+                .map(l -> l.getWsExt() != null && !l.getWsExt().isBlank() ? l.getWsExt() : l.getUsername())
+                .filter(s -> s != null && !s.isBlank())
+                .findFirst().orElse("8001");
+    }
+
+    /** Line summary exposed to「正在呼叫」so the quick-dial dialog can pick a line and show its dial mode. */
+    private Map<String, Object> toLineOption(SipLine l) {
+        String dialMode = normalizeDialMode(l.getDialMode());
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", l.getId());
+        m.put("name", l.getName());
+        m.put("dialMode", dialMode);
+        // A SIP registration carries a single call, whatever the configured limit says
+        m.put("concurrencyLimit", "sip_rtp".equals(dialMode) ? 1
+                : (l.getConcurrencyLimit() == null ? 1 : l.getConcurrencyLimit()));
+        return m;
     }
 
     public Map<String, Object> setMonitor(AuthUser user, String callUuid, boolean enabled) {
@@ -814,6 +841,11 @@ public class LiveCallService {
         if (st.intention != 2) {
             throw new BizException(422, "当前通话未接通或已结束");
         }
+        // On a real line the customer's words come from the telephony leg; injected text would desync
+        // the live transcript and recording from what the caller actually hears.
+        if (!"sim".equals(st.dialMode)) {
+            throw new BizException(422, "实线通话的客户语音来自线路本身，不支持模拟客户应答");
+        }
         String clean = text == null ? "" : text.trim();
         if (clean.length() > 500) {
             throw new BizException(422, "输入内容不能超过 500 字");
@@ -990,18 +1022,26 @@ public class LiveCallService {
         }
 
         // S4 Post-Call Closed Loop 2: Trigger configured Webhook / WeCom notifications asynchronously
-        // Includes both canonical camelCase keys and target-site documented compatibility keys
+        // Canonical schema shared with test webhook sample payload
+        long dialEpochMs = st.startedAt != null ? st.startedAt.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli() : System.currentTimeMillis();
+        long connEpochMs = st.answeredAt != null ? st.answeredAt.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli() : 0L;
+        long hangupEpochMs = endedNow.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
         Map<String, Object> hookPayload = new LinkedHashMap<>();
         hookPayload.put("action", "USER_PHONE_FINISH_NOTIFY");
         hookPayload.put("uuid", st.uuid);
         hookPayload.put("callUuid", st.uuid);
         hookPayload.put("direction", st.direction);
+        hookPayload.put("userId", st.ownerUserId);
         hookPayload.put("phone", st.phone);
         hookPayload.put("name", st.username);
         hookPayload.put("customerName", st.username);
         hookPayload.put("scriptName", st.scriptName);
         hookPayload.put("taskName", st.taskName);
+        hookPayload.put("intention", 9);
         hookPayload.put("grade", finalGrade);
+        hookPayload.put("dialtime", dialEpochMs);
+        hookPayload.put("connectedTime", connEpochMs);
+        hookPayload.put("hanguptime", hangupEpochMs);
         hookPayload.put("conversationtime", durSec);
         hookPayload.put("durationSec", durSec);
         hookPayload.put("talkRoundCount", rounds);
@@ -1009,6 +1049,7 @@ public class LiveCallService {
         hookPayload.put("markedValid", st.markedValid);
         hookPayload.put("remark", st.remark);
         hookPayload.put("endReason", safeReason);
+        hookPayload.put("hangupParty", safeReason.contains("人工") || safeReason.contains("系统") ? "caller" : "callee");
         hookPayload.put("chatList", view.get("chatList"));
         hookPayload.put("endedAt", endedNow.toString());
         pushIntegrationService.dispatchPostCallAsync(

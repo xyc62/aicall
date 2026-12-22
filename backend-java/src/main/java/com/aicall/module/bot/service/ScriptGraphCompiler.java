@@ -26,6 +26,7 @@ public class ScriptGraphCompiler {
             "(\\\\[1-9])|(\\(\\?[<=!])|(\\([^)]*[+*|][^)]*\\)\\s*[+*{])|(\\{\\d{3,})"
     );
     private static final int MAX_JUMP_HOPS = 5;
+    private static final Set<String> SYS_KEYWORD_BRANCHES = Set.of("SYS_ACCEPT", "SYS_DENY", "SYS_REFUSE");
 
     private final ObjectMapper objectMapper;
 
@@ -185,6 +186,10 @@ public class ScriptGraphCompiler {
                                 cb.put("patterns", validPatterns);
                                 cb.put("score", toInt(b.get("score"), 0));
                                 cb.put("targetNodeId", targetId);
+                                // The shared words are merged by the runtime, never baked into patterns, so editing them
+                                // needs no republish; a branch saved before the field existed inherits
+                                cb.put("useSysKeys", sysName != null && SYS_KEYWORD_BRANCHES.contains(sysName)
+                                        && (b.get("useSysKeys") == null || toBool(b.get("useSysKeys"))));
                                 compiledBranches.add(cb);
                             }
                         }
@@ -290,6 +295,7 @@ public class ScriptGraphCompiler {
             ck.put("tag", kb.getTag());
             ck.put("highPriority", kb.getHighPriority() != null && kb.getHighPriority() == 1);
             ck.put("keys", kb.getKeysText());
+            ck.put("ask", kb.getAskText() == null ? "" : kb.getAskText());
             ck.put("patterns", patterns);
             ck.put("answerType", kb.getAnswerType());
             ck.put("multiFlowId", kb.getMultiFlowId());

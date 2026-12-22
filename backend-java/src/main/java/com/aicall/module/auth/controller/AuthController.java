@@ -3,10 +3,12 @@ package com.aicall.module.auth.controller;
 import com.aicall.common.BizException;
 import com.aicall.common.R;
 import com.aicall.module.admin.entity.SipLine;
+import com.aicall.module.admin.entity.SysTenant;
 import com.aicall.module.admin.entity.SysUser;
 import com.aicall.module.admin.mapper.SipLineMapper;
 import com.aicall.module.admin.mapper.SysUserMapper;
 import com.aicall.module.admin.service.AuditLogService;
+import com.aicall.module.admin.service.TenantService;
 import com.aicall.module.admin.service.UserQueryService;
 import com.aicall.security.AuthContext;
 import com.aicall.security.AuthUser;
@@ -30,6 +32,7 @@ import java.util.*;
 @RequestMapping("/api/v1")
 public class AuthController {
     private final UserQueryService userQueryService;
+    private final TenantService tenantService;
     private final SysUserMapper userMapper;
     private final SipLineMapper lineMapper;
     private final PasswordEncoder passwordEncoder;
@@ -39,6 +42,7 @@ public class AuthController {
 
     public AuthController(
             UserQueryService userQueryService,
+            TenantService tenantService,
             SysUserMapper userMapper,
             SipLineMapper lineMapper,
             PasswordEncoder passwordEncoder,
@@ -47,6 +51,7 @@ public class AuthController {
             @Value("${aicall.security.cookie-secure:false}") boolean cookieSecure
     ) {
         this.userQueryService = userQueryService;
+        this.tenantService = tenantService;
         this.userMapper = userMapper;
         this.lineMapper = lineMapper;
         this.passwordEncoder = passwordEncoder;
@@ -70,6 +75,12 @@ public class AuthController {
                 || !passwordEncoder.matches(req.password(), user.getPasswordHash())) {
             throw new BizException(401, "账号或密码错误，或账号已停用");
         }
+        if (!"SUPER_ADMIN".equalsIgnoreCase(user.getRole())) {
+            SysTenant tenant = tenantService.findByIdCached(user.getTenantId());
+            if (!tenantService.isTenantActive(tenant)) {
+                throw new BizException(403, "所属企业已停用或服务已到期，请联系平台管理员");
+            }
+        }
         int ver = user.getTokenVersion() == null ? 1 : user.getTokenVersion();
         String token = tokenService.sign(user.getId(), user.getUsername(), user.getRole(), ver);
         ResponseCookie cookie = ResponseCookie.from(SessionTokenService.COOKIE_NAME, token)
@@ -85,7 +96,7 @@ public class AuthController {
         user.setUpdatedAt(LocalDateTime.now());
         userMapper.updateById(user);
         userQueryService.evictUser(user.getId());
-        auditLogService.record(user.getUsername(), "LOGIN", "user", String.valueOf(user.getId()), "账号登录");
+        auditLogService.record(user.getTenantId(), user.getUsername(), "LOGIN", "user", String.valueOf(user.getId()), "账号登录");
 
         // HttpOnly Cookie only — never leak session token in JSON body
         return R.ok(buildMePayload(new AuthUser(
@@ -104,7 +115,7 @@ public class AuthController {
                 userMapper.updateById(entity);
                 userQueryService.evictUser(u.id());
             }
-            auditLogService.record(u.username(), "LOGOUT", "user", String.valueOf(u.id()), "退出登录并吊销会话");
+            auditLogService.record(u.tenantId(), u.username(), "LOGOUT", "user", String.valueOf(u.id()), "退出登录并吊销会话");
         }
         ResponseCookie cookie = ResponseCookie.from(SessionTokenService.COOKIE_NAME, "")
                 .httpOnly(true)
@@ -124,11 +135,19 @@ public class AuthController {
     }
 
     private Map<String, Object> buildMePayload(AuthUser u) {
-        List<SipLine> lines = u.isAdmin()
-                ? lineMapper.selectList(new LambdaQueryWrapper<SipLine>().orderByAsc(SipLine::getId))
-                : lineMapper.selectList(new LambdaQueryWrapper<SipLine>()
-                        .eq(SipLine::getOwnerUserId, u.id())
-                        .orderByAsc(SipLine::getId));
+        List<SipLine> lines;
+        if (u.isSuperAdmin()) {
+            lines = lineMapper.selectList(new LambdaQueryWrapper<SipLine>().orderByAsc(SipLine::getId));
+        } else if (u.isTenantAdmin()) {
+            lines = lineMapper.selectList(new LambdaQueryWrapper<SipLine>()
+                    .eq(SipLine::getTenantId, u.tenantId())
+                    .orderByAsc(SipLine::getId));
+        } else {
+            lines = lineMapper.selectList(new LambdaQueryWrapper<SipLine>()
+                    .eq(SipLine::getTenantId, u.tenantId())
+                    .eq(SipLine::getOwnerUserId, u.id())
+                    .orderByAsc(SipLine::getId));
+        }
         List<Map<String, Object>> lineList = lines.stream().map(l -> Map.<String, Object>of(
                 "id", l.getId(),
                 "name", l.getName(),
@@ -140,12 +159,17 @@ public class AuthController {
                 ? List.of("workbench", "crm", "admin")
                 : List.of("workbench", "crm");
 
+        SysTenant tenant = tenantService.findByIdCached(u.tenantId());
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("id", u.id());
+        map.put("tenantId", u.tenantId());
+        map.put("tenantName", tenant == null ? "" : tenant.getName());
         map.put("username", u.username());
         map.put("displayName", u.displayName().isBlank() ? u.username() : u.displayName());
         map.put("role", u.role());
         map.put("isAdmin", u.isAdmin());
+        map.put("isSuperAdmin", u.isSuperAdmin());
+        map.put("isTenantAdmin", u.isTenantAdmin());
         map.put("seatNumber", u.seatNumber());
         map.put("modules", modules);
         map.put("lines", lineList);

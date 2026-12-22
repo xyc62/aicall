@@ -74,9 +74,23 @@ public class CallRecordService {
             Boolean markedValid,
             int limit
     ) {
-        int safeLimit = Math.max(1, Math.min(limit, 200));
+        return listRecords(user, q, grade, direction, markedValid, 1, limit);
+    }
+
+    public Map<String, Object> listRecords(
+            AuthUser user,
+            String q,
+            String grade,
+            String direction,
+            Boolean markedValid,
+            int page,
+            int pageSize
+    ) {
+        int safePage = Math.max(1, page);
+        int safeSize = Math.max(1, Math.min(pageSize, 200));
+        long offset = (long) (safePage - 1) * safeSize;
         LambdaQueryWrapper<CallRecord> qw = buildFilterQuery(user, q, grade, direction, markedValid);
-        qw.orderByDesc(CallRecord::getId).last("LIMIT " + safeLimit);
+        qw.orderByDesc(CallRecord::getId).last("LIMIT " + safeSize + " OFFSET " + offset);
         List<CallRecord> rows = recordMapper.selectList(qw);
 
         Map<Long, String> scriptNames = loadScriptNames(user.tenantId());
@@ -138,7 +152,13 @@ public class CallRecordService {
         summary.put("validCount", validCnt);
         summary.put("avgDurationSec", avgDur);
 
-        return Map.of("records", items, "summary", summary);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("records", items);
+        result.put("summary", summary);
+        result.put("total", total);
+        result.put("page", safePage);
+        result.put("pageSize", safeSize);
+        return result;
     }
 
     public Map<String, Object> getRecordDetail(AuthUser user, String callUuid) {

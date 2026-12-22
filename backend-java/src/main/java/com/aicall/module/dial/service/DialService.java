@@ -6,11 +6,13 @@ import com.aicall.bridge.VoiceRuntimeClient;
 import com.aicall.common.BizException;
 import com.aicall.module.admin.entity.CallBlacklist;
 import com.aicall.module.admin.entity.SipLine;
+import com.aicall.module.admin.entity.SysTenant;
 import com.aicall.module.admin.entity.SysUser;
 import com.aicall.module.admin.mapper.CallBlacklistMapper;
 import com.aicall.module.admin.mapper.SipLineMapper;
 import com.aicall.module.admin.mapper.SysUserMapper;
 import com.aicall.module.admin.service.AuditLogService;
+import com.aicall.module.admin.service.TenantService;
 import com.aicall.module.bot.entity.BotScript;
 import com.aicall.module.bot.mapper.BotScriptMapper;
 import com.aicall.module.bot.service.BotScriptService;
@@ -58,6 +60,7 @@ public class DialService {
     private final VoiceRuntimeClient runtimeClient;
     private final ChituCtiClient chituCtiClient;
     private final AuditLogService auditLogService;
+    private final TenantService tenantService;
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
 
@@ -75,6 +78,7 @@ public class DialService {
             VoiceRuntimeClient runtimeClient,
             ChituCtiClient chituCtiClient,
             AuditLogService auditLogService,
+            TenantService tenantService,
             JdbcTemplate jdbcTemplate,
             ObjectMapper objectMapper
     ) {
@@ -91,8 +95,16 @@ public class DialService {
         this.runtimeClient = runtimeClient;
         this.chituCtiClient = chituCtiClient;
         this.auditLogService = auditLogService;
+        this.tenantService = tenantService;
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
+    }
+
+    private void requireTenantActive(Long tenantId) {
+        SysTenant tenant = tenantService.findByIdCached(tenantId);
+        if (!tenantService.isTenantActive(tenant)) {
+            throw new BizException(403, "当前企业租户已停用或服务已到期，无法发起或启动外呼任务");
+        }
     }
 
     // ==================== Leads (名单数据) ====================
@@ -310,17 +322,25 @@ public class DialService {
                     "id", l.getId(),
                     "name", l.getName(),
                     "enabled", l.getEnabled() != null && l.getEnabled() == 1,
-                    "concurrencyLimit", l.getConcurrencyLimit() == null ? 1 : l.getConcurrencyLimit(),
+                    "concurrencyLimit", "sip_rtp".equals(LiveCallService.normalizeDialMode(l.getDialMode())) ? 1
+                            : (l.getConcurrencyLimit() == null ? 1 : l.getConcurrencyLimit()),
                     "mediaTransport", l.getMediaTransport()
             ));
         }
 
         List<Map<String, Object>> taskViews = tasks.stream().map(t -> toTaskView(t, scriptNames, lineNames)).toList();
-        return Map.of("tasks", taskViews, "scripts", scriptOptions, "lines", lineOptions);
+        return Map.of(
+                "tasks", taskViews,
+                "scripts", scriptOptions,
+                "lines", lineOptions,
+                "tenantMaxConcurrency", tenantService.getMaxConcurrency(user.tenantId()),
+                "tenantActiveCalls", liveCallService.countActiveCallsTotal(user.tenantId())
+        );
     }
 
     @Transactional
     public Map<String, Object> createTask(AuthUser user, Map<String, Object> body) {
+        requireTenantActive(user.tenantId());
         String name = str(body.get("name"), "");
         if (name.isEmpty() || name.length() > 128) {
             throw new BizException(422, "任务名称不能为空且不超过 128 字符");
@@ -339,7 +359,12 @@ public class DialService {
                 throw new BizException(422, "所选外呼线路不存在");
             }
         }
-        int concurrency = Math.max(1, Math.min(toInt(body.get("concurrency"), 2), 50));
+        int tenantMaxConcurrency = tenantService.getMaxConcurrency(user.tenantId());
+        int requestedConcurrency = toInt(body.get("concurrency"), 2);
+        if (requestedConcurrency > tenantMaxConcurrency) {
+            throw new BizException(422, "任务并发数超过当前企业租户上限（" + tenantMaxConcurrency + " 路）");
+        }
+        int concurrency = Math.max(1, Math.min(requestedConcurrency, Math.min(50, tenantMaxConcurrency)));
 
         DialTask t = new DialTask();
         t.setTenantId(user.tenantId());
@@ -379,6 +404,7 @@ public class DialService {
             throw new BizException(422, "仅支持 running 或 paused 状态");
         }
         if ("running".equals(status)) {
+            requireTenantActive(user.tenantId());
             long pending = leadMapper.selectCount(new LambdaQueryWrapper<DialLead>()
                     .eq(DialLead::getTaskId, taskId)
                     .eq(DialLead::getStatus, "pending"));
@@ -417,14 +443,35 @@ public class DialService {
 
     /**
      * Quick single outbound call directly from「正在呼叫」.
+     * The chosen line decides the path: a sim line is answered inside voice-runtime, while chitu_ws / sip_rtp lines
+     * go through the same real telephony binding as task dialing (see {@link #bindRealTelephonyLeg}).
      */
     public Map<String, Object> startQuickCall(AuthUser user, Map<String, Object> body) {
-        String rawPhone = str(body.get("phone"), "13800138666");
+        requireTenantActive(user.tenantId());
+        String rawPhone = str(body.get("phone"), "");
         String phone = PHONE_CLEAN_RE.matcher(rawPhone).replaceAll("");
         if (phone.length() < 5 || phone.length() > 20) throw new BizException(422, "请输入有效电话号码");
         if (loadActiveBlacklistSet(user.tenantId()).contains(phone)) {
             throw new BizException(422, "该号码命中通话黑名单，禁止发起外呼");
         }
+        if (liveCallService.countActiveCallsForUser(user) >= 20) {
+            throw new BizException(429, "当前活跃通话路数已达上限，请先挂断部分会话");
+        }
+
+        SipLine line = null;
+        Long lineId = toLong(body.get("lineId"));
+        if (lineId != null && lineId > 0) {
+            line = lineMapper.selectById(lineId);
+            if (line == null || !Objects.equals(line.getTenantId(), user.tenantId())) {
+                throw new BizException(422, "所选外呼线路不存在");
+            }
+            if (line.getEnabled() == null || line.getEnabled() == 0) {
+                throw new BizException(422, "所选外呼线路已停用，请先在线路管理中启用");
+            }
+        }
+        String dialMode = LiveCallService.normalizeDialMode(line == null ? null : line.getDialMode());
+        boolean realMedia = !"sim".equals(dialMode);
+
         Long scriptId = toLong(body.get("scriptId"));
         BotScript script = scriptId != null
                 ? scriptMapper.selectById(scriptId)
@@ -449,29 +496,74 @@ public class DialService {
         DialTask tempTask = new DialTask();
         tempTask.setName("即时外呼");
         tempTask.setScriptId(script.getId());
+        tempTask.setLineId(line != null ? line.getId() : null);
 
         String callUuid = "call-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-        LiveCallService.LiveCallState st = liveCallService.registerDialingCall(
-                user.tenantId(), user.id(), tempTask, tempLead, script.getName(), callUuid
-        );
+        LiveCallService.LiveCallState st;
+        // Capacity check and registration are one step: task dispatch counts the same lines under this lock
+        dispatchLock.lock();
+        try {
+            int tenantMaxConcurrency = tenantService.getMaxConcurrency(user.tenantId());
+            if (liveCallService.countActiveCallsTotal(user.tenantId()) >= tenantMaxConcurrency) {
+                throw new BizException(429, "当前企业租户并发已满（" + tenantMaxConcurrency + " 路），请稍后再试");
+            }
+            if (realMedia && liveCallService.countActiveCallsForLine(line.getId()) >= lineConcurrencyLimit(line)) {
+                throw new BizException(429, "所选外呼线路并发已满，请稍后再试或更换线路");
+            }
+            st = liveCallService.registerDialingCall(
+                    user.tenantId(), user.id(), tempTask, tempLead, script.getName(), callUuid, "outbound", dialMode, ""
+            );
+        } finally {
+            dispatchLock.unlock();
+        }
 
         Map<String, Object> compiledScripts = botScriptService.buildAllCompiledScriptsForRuntime(user.tenantId());
         Object compiledGraph = compiledScripts.get(String.valueOf(script.getId()));
-        Map<String, Object> runtimeRes = runtimeClient.startLiveCallSafe(Map.of(
-                "callUuid", callUuid,
-                "tenantId", user.tenantId(),
-                "scriptId", script.getId(),
-                "compiledGraph", compiledGraph != null ? compiledGraph : Map.of(),
-                "phone", phone,
-                "customerName", customerName,
-                "autoCustomer", Boolean.TRUE.equals(body.get("autoCustomer")),
-                "variables", Map.of("name", customerName, "company", company)
+        Map<String, Object> runtimeRes = runtimeClient.startLiveCallSafe(buildRuntimeStartRequest(
+                callUuid, user.tenantId(), null, script, compiledGraph != null ? compiledGraph : Map.of(),
+                phone, customerName, Boolean.TRUE.equals(body.get("autoCustomer")),
+                Map.of("name", customerName, "company", company), dialMode, line
         ));
         if (!Boolean.TRUE.equals(runtimeRes.get("accepted"))) {
-            liveCallService.abortFailedDial(st, "语音执行面未连接");
-            throw new BizException(502, "语音执行面暂未连接，无法发起实时呼叫");
+            // The runtime states the real cause: SIP line unregistered, line already in a call, INVITE refused ...
+            String detail = str(runtimeRes.get("detail"), "").trim();
+            if (detail.isEmpty() || "语音执行面暂未连接".equals(detail)) {
+                detail = "语音执行面暂未连接，无法发起实时呼叫";
+            }
+            liveCallService.abortFailedDial(st, detail);
+            auditLogService.record(user.username(), "QUICK_DIAL_FAILED", "call_record", callUuid,
+                    "即时外呼失败（" + maskPhone(phone) + "）：" + detail);
+            throw new BizException(502, detail);
+        }
+
+        RealLegResult leg;
+        try {
+            leg = bindRealTelephonyLeg(callUuid, st, phone, dialMode, line, runtimeRes);
+        } catch (Exception e) {
+            // The CTI bridge threw instead of answering: roll back exactly like a rejected dial
+            log.warn("Quick dial {} real-leg binding threw: {}", callUuid, e.toString());
+            leg = RealLegResult.fail("话路绑定异常（" + e.getClass().getSimpleName() + "）");
+        }
+        if (!leg.accepted()) {
+            // The telephony leg never went out, so the provisioned runtime session must not keep ringing
+            releaseRuntimeSessionQuietly(callUuid);
+            String reason = ("sip_rtp".equals(dialMode) ? "SIP 外呼失败: " : "赤兔外呼失败: ") + leg.message();
+            liveCallService.abortFailedDial(st, reason);
+            auditLogService.record(user.username(), "QUICK_DIAL_FAILED", "call_record", callUuid,
+                    "即时外呼失败（" + maskPhone(phone) + "）：" + reason);
+            throw new BizException(502, reason);
+        }
+        if (realMedia) {
+            auditLogService.record(user.username(), "QUICK_DIAL", "call_record", callUuid,
+                    "即时实线外呼（" + line.getName() + " · " + dialMode + "）：" + maskPhone(phone));
         }
         return liveCallService.toCallView(st);
+    }
+
+    /** One SIP registration carries one call at a time, whatever the configured limit says. */
+    private int lineConcurrencyLimit(SipLine line) {
+        if ("sip_rtp".equals(LiveCallService.normalizeDialMode(line.getDialMode()))) return 1;
+        return line.getConcurrencyLimit() == null ? 1 : Math.max(1, line.getConcurrencyLimit());
     }
 
     // ==================== Background Scheduler ====================
@@ -500,9 +592,12 @@ public class DialService {
             String dialMode,
             LiveCallService.LiveCallState liveState
     ) {
-        boolean chituReal() { return "chitu_ws".equals(dialMode); }
-        boolean sipReal() { return "sip_rtp".equals(dialMode); }
-        boolean realMedia() { return chituReal() || sipReal(); }
+        boolean realMedia() { return !"sim".equals(dialMode); }
+    }
+
+    private record RealLegResult(boolean accepted, String message) {
+        static RealLegResult ok() { return new RealLegResult(true, ""); }
+        static RealLegResult fail(String message) { return new RealLegResult(false, message); }
     }
 
     private void dispatchTaskWave(DialTask task) {
@@ -515,18 +610,32 @@ public class DialService {
             DialTask fresh = taskMapper.selectById(task.getId());
             if (fresh == null || !"running".equals(fresh.getStatus())) return;
 
+            // Enforce tenant active/expiry status on scheduled dispatch: auto-pause tasks if suspended or expired
+            SysTenant tenant = tenantService.findByIdCached(fresh.getTenantId());
+            if (!tenantService.isTenantActive(tenant)) {
+                jdbcTemplate.update(
+                        "UPDATE dial_task SET status = 'paused', updated_at = ? WHERE id = ? AND status = 'running'",
+                        LocalDateTime.now(), fresh.getId()
+                );
+                log.warn("Auto-paused task {} because tenant {} is suspended or expired", fresh.getId(), fresh.getTenantId());
+                return;
+            }
+
             int activeForTask = liveCallService.countActiveCallsForTask(fresh.getId());
+            int activeForTenant = liveCallService.countActiveCallsTotal(fresh.getTenantId());
+            int tenantCap = Math.max(0, tenantService.getMaxConcurrency(fresh.getTenantId()) - activeForTenant);
+            if (tenantCap <= 0) return;
+
             int taskCap = fresh.getConcurrency() == null ? 1 : Math.max(1, fresh.getConcurrency());
             int lineCap = taskCap;
             SipLine line = fresh.getLineId() != null ? lineMapper.selectById(fresh.getLineId()) : null;
             if (line != null) {
                 if (line.getEnabled() == null || line.getEnabled() == 0) return;
                 int activeForLine = liveCallService.countActiveCallsForLine(line.getId());
-                int maxLine = line.getConcurrencyLimit() == null ? 1 : Math.max(1, line.getConcurrencyLimit());
-                lineCap = Math.max(0, maxLine - activeForLine);
+                lineCap = Math.max(0, lineConcurrencyLimit(line) - activeForLine);
             }
 
-            int slots = Math.min(Math.max(0, taskCap - activeForTask), lineCap);
+            int slots = Math.min(Math.min(Math.max(0, taskCap - activeForTask), lineCap), tenantCap);
             if (slots <= 0) return;
 
             int intervalSec = loadUserDialInterval(fresh.getOwnerUserId());
@@ -558,10 +667,7 @@ public class DialService {
             Object compiledGraph = compiledScripts.get(String.valueOf(script.getId()));
             if (compiledGraph == null) return;
 
-            String lineDialMode = line == null || line.getDialMode() == null ? "sim" : line.getDialMode().trim().toLowerCase(Locale.ROOT);
-            if (!"chitu_ws".equals(lineDialMode) && !"sip_rtp".equals(lineDialMode)) {
-                lineDialMode = "sim";
-            }
+            String lineDialMode = LiveCallService.normalizeDialMode(line == null ? null : line.getDialMode());
             for (DialLead lead : pending) {
                 if (blacklist.contains(lead.getPhone())) {
                     LocalDateTime now = LocalDateTime.now();
@@ -598,22 +704,10 @@ public class DialService {
 
         for (PendingDialJob job : jobs) {
             Map<String, Object> vars = parseLeadVars(job.lead().getVarsJson(), job.lead().getCustomerName());
-            Map<String, Object> req = new LinkedHashMap<>();
-            req.put("callUuid", job.callUuid());
-            req.put("externalCallId", "");
-            req.put("dialMode", job.dialMode());
-            req.put("realMedia", job.realMedia());
-            req.put("tenantId", job.task().getTenantId());
-            req.put("taskId", job.task().getId());
-            req.put("scriptId", job.script().getId());
-            req.put("compiledGraph", job.compiledGraph());
-            req.put("phone", job.lead().getPhone());
-            req.put("customerName", job.lead().getCustomerName());
-            req.put("autoCustomer", !job.realMedia());
-            req.put("variables", vars);
-            if (job.line() != null) {
-                req.put("line", infraSyncService.toRuntimeLine(job.line()));
-            }
+            Map<String, Object> req = buildRuntimeStartRequest(
+                    job.callUuid(), job.task().getTenantId(), job.task().getId(), job.script(), job.compiledGraph(),
+                    job.lead().getPhone(), job.lead().getCustomerName(), !job.realMedia(), vars, job.dialMode(), job.line()
+            );
 
             // Step 1: Pre-provision Python runtime session (and for sip_rtp, send real SIP INVITE)
             Map<String, Object> res = runtimeClient.startLiveCallSafe(req);
@@ -623,56 +717,126 @@ public class DialService {
                 log.warn("Paused task {} because voice-runtime rejected dial for {}: {}", job.task().getId(), maskPhone(job.lead().getPhone()), reason);
                 break;
             }
-            if (job.sipReal()) {
-                String sipCid = str(res.get("externalCallId"), "");
-                if (!sipCid.isEmpty()) {
-                    liveCallService.bindExternalCallId(job.liveState(), "sip_rtp", sipCid);
-                }
-            }
 
-            // Step 2: For real Chitu WS lines, invoke encrypted CTI dial API & bind returned externalCallId
-            if (job.chituReal()) {
-                SipLine line = job.line();
-                Map<String, Object> extra = infraSyncService.parseLineExtra(line.getExtraJson());
-                String ext = (line.getWsExt() != null && !line.getWsExt().isBlank())
-                        ? line.getWsExt().trim()
-                        : (line.getUsername() == null ? "" : line.getUsername().trim());
-                String seat = str(extra.get("ctiSeatNumber"), "");
-                if (seat.isEmpty() && line.getOwnerUserId() != null) {
-                    SysUser owner = userMapper.selectById(line.getOwnerUserId());
-                    if (owner != null && owner.getSeatNumber() != null && !owner.getSeatNumber().isBlank()) {
-                        seat = owner.getSeatNumber().trim();
-                    }
-                }
-                if (seat.isEmpty()) seat = ext;
-                String customDialPath = str(extra.get("ctiDialPath"), "");
-
-                ChituCtiClient.DialResult dialRes = chituCtiClient.dialOutbound(
-                        ext, seat, job.lead().getPhone(), job.callUuid(), customDialPath
-                );
-                if (!dialRes.accepted()) {
-                    rollbackFailedDialJob(job, "赤兔外呼失败: " + dialRes.message(), true);
-                    auditLogService.record("scheduler", "CHITU_DIAL_FAILED", "dial_task",
-                            String.valueOf(job.task().getId()),
-                            "赤兔实线外呼失败（" + maskPhone(job.lead().getPhone()) + "）：" + dialRes.message());
-                    log.warn("Paused task {} because Chitu CTI dial failed for {}: {}", job.task().getId(), maskPhone(job.lead().getPhone()), dialRes.message());
-                    break;
-                }
-                String extId = dialRes.externalCallId();
-                liveCallService.bindExternalCallId(job.liveState(), "chitu_ws", extId);
-                if (extId != null && !extId.isBlank() && !extId.equals(job.callUuid())) {
-                    runtimeClient.bindCallAliasSafe(job.callUuid(), extId);
-                }
+            // Step 2: Bind the real telephony leg to the provisioned session
+            RealLegResult leg = bindRealTelephonyLeg(
+                    job.callUuid(), job.liveState(), job.lead().getPhone(), job.dialMode(), job.line(), res
+            );
+            if (!leg.accepted()) {
+                rollbackFailedDialJob(job, "赤兔外呼失败: " + leg.message(), true);
+                auditLogService.record("scheduler", "CHITU_DIAL_FAILED", "dial_task",
+                        String.valueOf(job.task().getId()),
+                        "赤兔实线外呼失败（" + maskPhone(job.lead().getPhone()) + "）：" + leg.message());
+                log.warn("Paused task {} because Chitu CTI dial failed for {}: {}", job.task().getId(), maskPhone(job.lead().getPhone()), leg.message());
+                break;
             }
+        }
+    }
+
+    /**
+     * Body of POST /internal/v1/calls/start shared by task dialing and quick dial, so both entry points hand
+     * voice-runtime the same view of the call (dial mode, real-media flag, line credentials, auto-customer policy).
+     */
+    private Map<String, Object> buildRuntimeStartRequest(
+            String callUuid,
+            Long tenantId,
+            Long taskId,
+            BotScript script,
+            Object compiledGraph,
+            String phone,
+            String customerName,
+            boolean autoCustomer,
+            Map<String, Object> variables,
+            String dialMode,
+            SipLine line
+    ) {
+        boolean realMedia = !"sim".equals(dialMode);
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("callUuid", callUuid);
+        req.put("externalCallId", "");
+        req.put("dialMode", dialMode);
+        req.put("realMedia", realMedia);
+        req.put("tenantId", tenantId);
+        if (taskId != null) req.put("taskId", taskId);
+        req.put("scriptId", script.getId());
+        req.put("compiledGraph", compiledGraph);
+        req.put("phone", phone);
+        req.put("customerName", customerName);
+        // A real line can only be answered by the callee, so the scripted auto-customer must never run on it
+        req.put("autoCustomer", !realMedia && autoCustomer);
+        req.put("variables", variables);
+        if (line != null) {
+            req.put("line", infraSyncService.toRuntimeLine(line));
+        }
+        return req;
+    }
+
+    /**
+     * Step 2 of an outbound dial: attach the telephony leg to the runtime session provisioned in Step 1.
+     * sip_rtp sessions already carry the call-id of the SIP INVITE sent by the runtime; chitu_ws sessions need the
+     * Chitu CTI dial API (OpenAPI or native dedicated_ai) to place the call; sim sessions have nothing to bind.
+     */
+    private RealLegResult bindRealTelephonyLeg(
+            String callUuid,
+            LiveCallService.LiveCallState st,
+            String phone,
+            String dialMode,
+            SipLine line,
+            Map<String, Object> startRes
+    ) {
+        if ("sip_rtp".equals(dialMode)) {
+            String sipCid = str(startRes.get("externalCallId"), "");
+            if (!sipCid.isEmpty()) {
+                liveCallService.bindExternalCallId(st, "sip_rtp", sipCid);
+            }
+            return RealLegResult.ok();
+        }
+        if (!"chitu_ws".equals(dialMode)) {
+            return RealLegResult.ok();
+        }
+        String[] extSeat = resolveCtiExtAndSeat(line);
+        String customDialPath = str(infraSyncService.parseLineExtra(line.getExtraJson()).get("ctiDialPath"), "");
+        ChituCtiClient.DialResult dialRes = chituCtiClient.dialOutbound(
+                extSeat[0], extSeat[1], phone, callUuid, customDialPath
+        );
+        if (!dialRes.accepted()) {
+            return RealLegResult.fail(dialRes.message());
+        }
+        String extId = dialRes.externalCallId();
+        liveCallService.bindExternalCallId(st, "chitu_ws", extId);
+        if (extId != null && !extId.isBlank() && !extId.equals(callUuid)) {
+            runtimeClient.bindCallAliasSafe(callUuid, extId);
+        }
+        return RealLegResult.ok();
+    }
+
+    /** Chitu extension + CTI seat for a line: wsExt (or username) plus ctiSeatNumber, falling back to the owner's seat. */
+    private String[] resolveCtiExtAndSeat(SipLine line) {
+        Map<String, Object> extra = infraSyncService.parseLineExtra(line.getExtraJson());
+        String ext = (line.getWsExt() != null && !line.getWsExt().isBlank())
+                ? line.getWsExt().trim()
+                : (line.getUsername() == null ? "" : line.getUsername().trim());
+        String seat = str(extra.get("ctiSeatNumber"), "");
+        if (seat.isEmpty() && line.getOwnerUserId() != null) {
+            SysUser owner = userMapper.selectById(line.getOwnerUserId());
+            if (owner != null && owner.getSeatNumber() != null && !owner.getSeatNumber().isBlank()) {
+                seat = owner.getSeatNumber().trim();
+            }
+        }
+        if (seat.isEmpty()) seat = ext;
+        return new String[]{ext, seat};
+    }
+
+    private void releaseRuntimeSessionQuietly(String callUuid) {
+        try {
+            runtimeClient.controlLiveCall(callUuid, Map.of("action", "hangup"));
+        } catch (Exception ignored) {
         }
     }
 
     private void rollbackFailedDialJob(PendingDialJob job, String reason, boolean cleanupRuntime) {
         if (cleanupRuntime) {
-            try {
-                runtimeClient.controlLiveCall(job.callUuid(), Map.of("action", "hangup"));
-            } catch (Exception ignored) {
-            }
+            releaseRuntimeSessionQuietly(job.callUuid());
         }
         LocalDateTime now = LocalDateTime.now();
         liveCallService.abortFailedDial(job.liveState(), reason);

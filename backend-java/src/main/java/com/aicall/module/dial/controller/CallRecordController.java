@@ -28,9 +28,13 @@ public class CallRecordController {
             @RequestParam(defaultValue = "") String direction,
             @RequestParam(required = false) Boolean markedValid,
             @RequestParam(defaultValue = "100") int limit,
+            @RequestParam(required = false) Integer page,
+            @RequestParam(required = false) Integer pageSize,
             HttpServletRequest req
     ) {
-        return R.ok(recordService.listRecords(AuthContext.get(req), q, grade, direction, markedValid, limit));
+        int effectivePage = page == null ? 1 : Math.max(1, page);
+        int effectiveSize = pageSize != null ? pageSize : limit;
+        return R.ok(recordService.listRecords(AuthContext.get(req), q, grade, direction, markedValid, effectivePage, effectiveSize));
     }
 
     @GetMapping("/calls/records/{callUuid}")

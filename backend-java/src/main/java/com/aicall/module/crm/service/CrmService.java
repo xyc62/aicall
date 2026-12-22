@@ -9,12 +9,15 @@ import com.aicall.module.crm.mapper.CrmWorkReminderMapper;
 import com.aicall.module.integration.service.PushIntegrationService;
 import com.aicall.security.AuthUser;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -119,7 +122,7 @@ public class CrmService {
                     remindTitle.isEmpty() ? ("客户跟进：" + c.getName() + "（" + c.getPhone() + "）") : remindTitle,
                     c.getNextFollowAt());
         }
-        auditLogService.record(user.username(), "CRM_CUSTOMER_CREATE", "crm_customer", String.valueOf(c.getId()),
+        auditLogService.record(user.tenantId(), user.username(), "CRM_CUSTOMER_CREATE", "crm_customer", String.valueOf(c.getId()),
                 "新建客户档案 " + name + " (" + phone + ")");
         return toCustomerView(c);
     }
@@ -130,25 +133,39 @@ public class CrmService {
         if ("sea".equals(c.getStatus()) || c.getOwnerUserId() == null) {
             throw new BizException(422, "公海客户请先领取至名下后再编辑跟进");
         }
+        // An explicit conditional update instead of updateById. updateById leaves null fields out of the SET clause,
+        // so a follow-up time that was cleared (nextFollowAt = null) silently stayed as it was; and the conditions
+        // keep a customer that was released to the sea since the read above from being written back under a name
+        LambdaUpdateWrapper<CrmCustomer> uw = new LambdaUpdateWrapper<CrmCustomer>()
+                .eq(CrmCustomer::getId, id)
+                .eq(CrmCustomer::getTenantId, user.tenantId())
+                .ne(CrmCustomer::getStatus, "sea")
+                .isNotNull(CrmCustomer::getOwnerUserId)
+                .set(CrmCustomer::getUpdatedAt, LocalDateTime.now());
+        if (!user.isAdmin()) {
+            uw.eq(CrmCustomer::getOwnerUserId, user.id());
+        }
         if (body.containsKey("name")) {
             String name = str(body.get("name"), "");
             if (name.isEmpty() || name.length() > 64) throw new BizException(422, "客户姓名长度非法");
-            c.setName(name);
+            uw.set(CrmCustomer::getName, name);
         }
         if (body.containsKey("grade")) {
-            c.setGrade(truncate(str(body.get("grade"), c.getGrade()), 32));
+            uw.set(CrmCustomer::getGrade, truncate(str(body.get("grade"), c.getGrade()), 32));
         }
         if (body.containsKey("status")) {
-            c.setStatus(normalizeStatus(str(body.get("status"), c.getStatus())));
+            uw.set(CrmCustomer::getStatus, normalizeStatus(str(body.get("status"), c.getStatus())));
         }
         if (body.containsKey("tags")) {
-            c.setTagsJson(toJson(extractTags(body.get("tags"))));
+            uw.set(CrmCustomer::getTagsJson, toJson(extractTags(body.get("tags"))));
         }
         if (body.containsKey("nextFollowAt")) {
-            c.setNextFollowAt(parseDateTime(body.get("nextFollowAt")));
+            uw.set(CrmCustomer::getNextFollowAt, parseDateTime(body.get("nextFollowAt")));
         }
-        c.setUpdatedAt(LocalDateTime.now());
-        customerMapper.updateById(c);
+        if (customerMapper.update(null, uw) == 0) {
+            throw new BizException(409, "客户状态已变更，请刷新后重试");
+        }
+        c = customerMapper.selectById(id);
 
         String followNote = str(body.get("followNote"), "");
         if (!followNote.isEmpty() || (body.containsKey("createReminder") && Boolean.TRUE.equals(body.get("createReminder")))) {
@@ -179,7 +196,7 @@ public class CrmService {
                 "DELETE FROM crm_work_reminder WHERE tenant_id = ? AND customer_id = ? AND status = 'pending'",
                 user.tenantId(), id
         );
-        auditLogService.record(user.username(), "CRM_CUSTOMER_RELEASE", "crm_customer", String.valueOf(id),
+        auditLogService.record(user.tenantId(), user.username(), "CRM_CUSTOMER_RELEASE", "crm_customer", String.valueOf(id),
                 "释放客户 " + c.getName() + " 回公海");
 
         Map<String, Object> memberInfo = Map.of(
@@ -188,7 +205,7 @@ public class CrmService {
                 "name", c.getName(),
                 "grade", c.getGrade() == null ? "" : c.getGrade()
         );
-        pushIntegrationService.dispatchCrmMoveAsync(user.tenantId(), user.id(), Map.of(
+        notifyCrmMoveAfterCommit(user.tenantId(), user.id(), Map.of(
                 "action", "CRM_MOVE_NOTIFY",
                 "moveType", "RELEASE_TO_SEA",
                 "customerId", c.getId(),
@@ -210,7 +227,7 @@ public class CrmService {
                 .eq(CrmWorkReminder::getTenantId, user.tenantId())
                 .eq(CrmWorkReminder::getCustomerId, id));
         customerMapper.deleteById(id);
-        auditLogService.record(user.username(), "CRM_CUSTOMER_DELETE", "crm_customer", String.valueOf(id),
+        auditLogService.record(user.tenantId(), user.username(), "CRM_CUSTOMER_DELETE", "crm_customer", String.valueOf(id),
                 "删除客户档案 " + c.getName());
     }
 
@@ -252,7 +269,7 @@ public class CrmService {
         createReminderInternal(user.tenantId(), user.id(), id, "",
                 "公海新领客户首次回访：" + (c != null ? c.getName() + "（" + c.getPhone() + "）" : "#" + id),
                 now.plusHours(4));
-        auditLogService.record(user.username(), "CRM_SEA_CLAIM", "crm_customer", String.valueOf(id),
+        auditLogService.record(user.tenantId(), user.username(), "CRM_SEA_CLAIM", "crm_customer", String.valueOf(id),
                 "从公海领取客户 " + (c != null ? c.getName() : String.valueOf(id)));
 
         if (c != null) {
@@ -262,7 +279,7 @@ public class CrmService {
                     "name", c.getName(),
                     "grade", c.getGrade() == null ? "" : c.getGrade()
             );
-            pushIntegrationService.dispatchCrmMoveAsync(user.tenantId(), user.id(), Map.of(
+            notifyCrmMoveAfterCommit(user.tenantId(), user.id(), Map.of(
                     "action", "CRM_MOVE_NOTIFY",
                     "moveType", "CLAIM_FROM_SEA",
                     "customerId", c.getId(),
@@ -341,6 +358,24 @@ public class CrmService {
     }
 
     // ==================== Helpers ====================
+
+    /**
+     * Tells the outside that a customer moved once the move is committed. Sent from inside the transaction it was
+     * still reported when the transaction rolled back, so the customer never moved as far as the CRM on the other
+     * end was told. Without an open transaction there is nothing to wait for.
+     */
+    private void notifyCrmMoveAfterCommit(Long tenantId, Long userId, Map<String, Object> payload) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            pushIntegrationService.dispatchCrmMoveAsync(tenantId, userId, payload);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                pushIntegrationService.dispatchCrmMoveAsync(tenantId, userId, payload);
+            }
+        });
+    }
 
     private CrmWorkReminder createReminderInternal(
             Long tenantId, Long ownerUserId, Long customerId, String callUuid, String title, LocalDateTime remindAt

@@ -15,7 +15,7 @@ import java.util.*;
 @Service
 public class SystemConfigService {
     public static final Set<String> VALID_SECTIONS = Set.of(
-            "asr", "tts", "llm", "bge", "cti", "webhook", "mcp", "sip"
+            "asr", "tts", "llm", "bge", "cti", "webhook", "mcp", "sip", DialogueKeywordService.SECTION
     );
 
     private final SysConfigMapper configMapper;

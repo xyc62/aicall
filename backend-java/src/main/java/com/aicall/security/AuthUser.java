@@ -8,7 +8,15 @@ public record AuthUser(
         String role,
         String seatNumber
 ) {
+    public boolean isSuperAdmin() {
+        return "SUPER_ADMIN".equalsIgnoreCase(role);
+    }
+
+    public boolean isTenantAdmin() {
+        return "TENANT_ADMIN".equalsIgnoreCase(role) || "ADMIN".equalsIgnoreCase(role);
+    }
+
     public boolean isAdmin() {
-        return "ADMIN".equalsIgnoreCase(role);
+        return isSuperAdmin() || isTenantAdmin();
     }
 }

@@ -24,6 +24,8 @@ public class BotScriptService {
     private static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
     private static final int MAX_WORKSPACE_JSON_CHARS = 2 * 1024 * 1024;
     private static final int MAX_KB_ITEMS = 500;
+    /** Base64 length of the largest script audio the voice runtime accepts: 8MiB (8,388,608 bytes) encodes to 11,184,812 characters. */
+    private static final int MAX_SCRIPT_AUDIO_BASE64_LEN = 11_200_000;
     private static final java.util.regex.Pattern SAFE_AUDIO_KEY_RE = java.util.regex.Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
 
     private final BotGroupMapper groupMapper;
@@ -234,6 +236,15 @@ public class BotScriptService {
         jdbcTemplate.queryForObject("SELECT id FROM bot_script WHERE id = ? FOR UPDATE", Long.class, scriptId);
         BotScriptRevision rev = ensureLatestRevision(s, user.username());
 
+        // Optimistic lock: if client sends expectedVersionNo, reject stale overwrites with 409
+        if (body.containsKey("expectedVersionNo") && body.get("expectedVersionNo") != null) {
+            int expectedVer = toInt(body.get("expectedVersionNo"), -1);
+            int currentVer = rev.getVersionNo() == null ? 1 : rev.getVersionNo();
+            if (expectedVer > 0 && expectedVer != currentVer) {
+                throw new BizException(409, "话术已被其他窗口或成员修改（当前版本 v" + currentVer + "），请刷新后再保存");
+            }
+        }
+
         if (body.containsKey("flows") && body.get("flows") != null) {
             String json = toJson(body.get("flows"));
             if (json.length() > MAX_WORKSPACE_JSON_CHARS) {
@@ -255,6 +266,7 @@ public class BotScriptService {
             }
             rev.setAfterCallJson(json);
         }
+        rev.setVersionNo((rev.getVersionNo() == null ? 1 : rev.getVersionNo()) + 1);
         revisionMapper.updateById(rev);
 
         if (body.containsKey("kbItems") && body.get("kbItems") instanceof List<?> rawKbs) {
@@ -398,6 +410,182 @@ public class BotScriptService {
         scriptMapper.deleteById(scriptId);
         runtimeClient.evictScriptSafe(scriptId);
         auditLogService.record(user.username(), "BOT_SCRIPT_DELETE", "bot_script", String.valueOf(scriptId), "删除话术 " + s.getName());
+    }
+
+    public Map<String, Object> exportScript(AuthUser user, Long scriptId) {
+        Map<String, Object> ws = getWorkspace(user, scriptId);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> scriptDto = (Map<String, Object>) ws.get("script");
+
+        Map<String, Object> scriptMeta = new LinkedHashMap<>();
+        scriptMeta.put("name", str(scriptDto.get("name"), "未命名话术"));
+        scriptMeta.put("category", str(scriptDto.get("category"), "pro"));
+        scriptMeta.put("industry", str(scriptDto.get("industry"), "企业服务"));
+        scriptMeta.put("subIndustry", str(scriptDto.get("subIndustry"), "广告推广"));
+        scriptMeta.put("desc", str(scriptDto.get("desc"), ""));
+
+        Map<String, Object> pkg = new LinkedHashMap<>();
+        pkg.put("format", "aicall-script-package");
+        pkg.put("schemaVersion", 1);
+        pkg.put("exportedAt", LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+        pkg.put("script", scriptMeta);
+        pkg.put("flows", ws.get("flows"));
+        pkg.put("kbGroups", ws.get("kbGroups"));
+        pkg.put("kbItems", ws.get("kbItems"));
+        pkg.put("afterCallRules", ws.get("afterCallRules"));
+        pkg.put("settings", ws.get("settings"));
+
+        auditLogService.record(user.username(), "BOT_SCRIPT_EXPORT", "bot_script", String.valueOf(scriptId),
+                "导出话术包 " + scriptMeta.get("name"));
+        return pkg;
+    }
+
+    @Transactional
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> importScript(AuthUser user, Map<String, Object> body) {
+        if (body == null || body.isEmpty()) {
+            throw new BizException(422, "话术导入数据不能为空");
+        }
+        Map<String, Object> pkg = body.get("packageData") instanceof Map<?, ?> rawPkg
+                ? (Map<String, Object>) rawPkg
+                : body;
+
+        Map<String, Object> scriptMeta = pkg.get("script") instanceof Map<?, ?> rawMeta
+                ? (Map<String, Object>) rawMeta
+                : Map.of();
+
+        String name = str(body.get("name"), "");
+        if (name.isEmpty()) name = str(scriptMeta.get("name"), "");
+        if (name.isEmpty()) name = "导入话术";
+        name = truncateStr(name, 128);
+
+        String category = str(body.get("category"), "");
+        if (category.isEmpty()) category = str(scriptMeta.get("category"), "pro");
+        if (!Set.of("pro", "normal", "llm").contains(category)) category = "pro";
+
+        Long groupId = validateGroupOwnership(user.tenantId(), toLong(body.get("groupId"), 0L));
+        String industry = truncateStr(str(scriptMeta.get("industry"), "企业服务"), 64);
+        String subIndustry = truncateStr(str(scriptMeta.get("subIndustry"), "广告推广"), 64);
+        String desc = truncateStr(str(scriptMeta.get("desc"), "通过话术包导入创建。"), 512);
+
+        if (!(pkg.get("flows") instanceof Map<?, ?>) && !(pkg.get("kbItems") instanceof List<?>)) {
+            throw new BizException(422, "话术包格式无效：缺少 flows 或 kbItems 数据");
+        }
+
+        BotScript s = new BotScript();
+        s.setTenantId(user.tenantId());
+        s.setGroupId(groupId);
+        s.setOwnerUserId(user.id());
+        s.setName(name);
+        s.setCategory(category);
+        s.setStatus("draft");
+        s.setEnabled(0);
+        s.setIndustry(industry);
+        s.setSubIndustry(subIndustry);
+        s.setDescription(desc);
+        s.setNeedsReload(1);
+        s.setCreatedAt(LocalDateTime.now());
+        s.setUpdatedAt(LocalDateTime.now());
+        scriptMapper.insert(s);
+
+        Map<String, Object> normalizedFlows = new LinkedHashMap<>();
+        int flowCount = 0;
+        int nodeCount = 0;
+        if (pkg.get("flows") instanceof Map<?, ?> rawFlows) {
+            for (String flowKey : List.of("10", "20")) {
+                Object rawList = rawFlows.get(flowKey);
+                List<Map<String, Object>> cleanedList = new ArrayList<>();
+                if (rawList instanceof List<?> list) {
+                    for (Object item : list) {
+                        if (item instanceof Map<?, ?> fm) {
+                            Map<String, Object> copy = new LinkedHashMap<>();
+                            for (Map.Entry<?, ?> entry : fm.entrySet()) {
+                                copy.put(String.valueOf(entry.getKey()), entry.getValue());
+                            }
+                            copy.put("scriptId", s.getId());
+                            if (copy.get("nodes") instanceof List<?> nl) {
+                                nodeCount += nl.size();
+                            }
+                            cleanedList.add(copy);
+                            flowCount++;
+                        }
+                    }
+                }
+                normalizedFlows.put(flowKey, cleanedList);
+            }
+        }
+        if (flowCount == 0) {
+            normalizedFlows = defaultFlows(s.getId());
+            flowCount = 1;
+            nodeCount = 2;
+        }
+
+        String flowsJson = toJson(normalizedFlows);
+        if (flowsJson.length() > MAX_WORKSPACE_JSON_CHARS) {
+            throw new BizException(422, "导入流程配置体积超过上限 (2MB)");
+        }
+
+        Map<String, Object> mergedSettings = new LinkedHashMap<>(defaultSettings());
+        if (pkg.get("settings") instanceof Map<?, ?> rawSettings) {
+            for (Map.Entry<?, ?> entry : rawSettings.entrySet()) {
+                mergedSettings.put(String.valueOf(entry.getKey()), entry.getValue());
+            }
+        }
+        String settingsJson = toJson(mergedSettings);
+        if (settingsJson.length() > MAX_WORKSPACE_JSON_CHARS) {
+            throw new BizException(422, "导入话术设置体积超过上限");
+        }
+
+        List<?> afterCallList = pkg.get("afterCallRules") instanceof List<?> rawRules
+                ? rawRules
+                : defaultAfterCallRules();
+        String afterCallJson = toJson(afterCallList);
+        if (afterCallJson.length() > MAX_WORKSPACE_JSON_CHARS) {
+            throw new BizException(422, "导入话后规则体积超过上限");
+        }
+
+        BotScriptRevision rev = new BotScriptRevision();
+        rev.setScriptId(s.getId());
+        rev.setVersionNo(1);
+        rev.setFlowsJson(flowsJson);
+        rev.setSettingsJson(settingsJson);
+        rev.setAfterCallJson(afterCallJson);
+        rev.setCompiledHash("");
+        rev.setCreatedBy(user.username());
+        rev.setCreatedAt(LocalDateTime.now());
+        revisionMapper.insert(rev);
+
+        int kbCount = 0;
+        if (pkg.get("kbItems") instanceof List<?> rawKbs) {
+            if (rawKbs.size() > MAX_KB_ITEMS) {
+                throw new BizException(422, "导入知识库条数不能超过 " + MAX_KB_ITEMS);
+            }
+            Map<Integer, String> groupNameById = new HashMap<>();
+            if (pkg.get("kbGroups") instanceof List<?> rawGrps) {
+                for (Object obj : rawGrps) {
+                    if (obj instanceof Map<?, ?> m) {
+                        groupNameById.put(toInt(m.get("id"), 1), truncateStr(str(m.get("name"), "业务核心问题"), 64));
+                    }
+                }
+            }
+            for (Object obj : rawKbs) {
+                if (!(obj instanceof Map<?, ?> m)) continue;
+                BotKnowledge kb = fromKbMap(user.tenantId(), s.getId(), m, groupNameById);
+                kb.setId(null);
+                knowledgeMapper.insert(kb);
+                kbCount++;
+            }
+        }
+
+        auditLogService.record(user.username(), "BOT_SCRIPT_IMPORT", "bot_script", String.valueOf(s.getId()),
+                "导入话术包 " + name + "（流程=" + flowCount + "，节点=" + nodeCount + "，知识库=" + kbCount + "）");
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("script", toScriptDto(s, flowsJson.length() + settingsJson.length()));
+        out.put("importedFlowCount", flowCount);
+        out.put("importedNodeCount", nodeCount);
+        out.put("importedKbCount", kbCount);
+        return out;
     }
 
     // ==================== Semantic Labels ====================
@@ -644,7 +832,9 @@ public class BotScriptService {
         if (b64.isEmpty()) {
             throw new BizException(422, "录音内容不能为空");
         }
-        if (b64.length() > 10_700_000) {
+        // 8MiB = 8,388,608 bytes encodes to 11,184,812 Base64 characters; the same figure is enforced by the
+        // voice runtime, so a file the frontend's 8MB check lets through is never refused here
+        if (b64.length() > MAX_SCRIPT_AUDIO_BASE64_LEN) {
             throw new BizException(422, "单条录音文件不能超过 8MB");
         }
         Map<String, Object> req = new LinkedHashMap<>();
@@ -937,11 +1127,7 @@ public class BotScriptService {
         root.put("responseSpeed", 1004);
         root.put("sendSms", false);
         root.put("smsTemplateId", 0);
-        root.put("branches", List.of(
-                Map.of("id", 1, "title", "肯定", "sysName", "SYS_ACCEPT", "attr", "肯定", "checked", true, "keys", "方便,可以,说吧,好的,嗯", "ask", "", "score", 10, "targetNodeId", base + 2),
-                Map.of("id", 2, "title", "拒绝", "sysName", "SYS_REFUSE", "attr", "拒绝", "checked", true, "keys", "不方便,不需要,忙,挂了", "ask", "", "score", 0, "targetNodeId", base + 2),
-                Map.of("id", 3, "title", "未识别", "sysName", "SYS_UNKNOW", "attr", "默认", "checked", true, "locked", true, "keys", "未匹配兜底", "ask", "", "score", 0, "targetNodeId", base + 2)
-        ));
+        root.put("branches", defaultBranches(base + 2));
 
         Map<String, Object> mainFlow = new LinkedHashMap<>();
         mainFlow.put("id", base + 10);
@@ -954,6 +1140,88 @@ public class BotScriptService {
         return map;
     }
 
+    /**
+     * The branches a new script starts with. The shared 肯定 / 否定 / 拒绝 words belong to the system keyword
+     * library and arrive through inheritance, so "keys" stays empty until the owner adds words of their own.
+     */
+    private List<Map<String, Object>> defaultBranches(long endNodeId) {
+        return List.of(
+                defaultBranch(1, "拒绝", "SYS_REFUSE", endNodeId),
+                defaultBranch(2, "否定", "SYS_DENY", endNodeId),
+                defaultBranch(3, "肯定", "SYS_ACCEPT", endNodeId),
+                defaultBranch(4, "未识别", "SYS_UNKNOW", endNodeId)
+        );
+    }
+
+    private Map<String, Object> defaultBranch(long id, String title, String sysName, long targetNodeId) {
+        boolean fallback = "SYS_UNKNOW".equals(sysName);
+        Map<String, Object> b = new LinkedHashMap<>();
+        b.put("id", id);
+        b.put("title", title);
+        b.put("sysName", sysName);
+        b.put("attr", fallback ? "默认" : title);
+        b.put("checked", true);
+        b.put("locked", fallback);
+        b.put("custom", false);
+        b.put("useSysKeys", !fallback);
+        b.put("keys", "");
+        b.put("ask", "");
+        b.put("score", "SYS_ACCEPT".equals(sysName) ? 10 : 0);
+        b.put("targetNodeId", targetNodeId);
+        return b;
+    }
+
+    /**
+     * How far the system keyword library reaches, counted over the latest saved version of every script of every
+     * tenant: the lists are platform-wide, and the admin who edits them owns few of the scripts they change.
+     */
+    public Map<String, Object> systemKeywordImpact() {
+        Set<String> inheritable = Set.of("SYS_ACCEPT", "SYS_DENY", "SYS_REFUSE");
+        int scripts = 0;
+        int inheriting = 0;
+        int detached = 0;
+        for (BotScript s : scriptMapper.selectList(new LambdaQueryWrapper<BotScript>()
+                .orderByAsc(BotScript::getId))) {
+            BotScriptRevision rev = findLatestRevision(s.getId());
+            if (rev == null) continue;
+            Map<String, Object> flows = readMap(rev.getFlowsJson());
+            int before = inheriting + detached;
+            for (String key : List.of("10", "20")) {
+                for (Map<String, Object> flow : mapList(flows.get(key))) {
+                    for (Map<String, Object> node : mapList(flow.get("nodes"))) {
+                        for (Map<String, Object> branch : mapList(node.get("branches"))) {
+                            if (!inheritable.contains(str(branch.get("sysName"), ""))) continue;
+                            if (Boolean.FALSE.equals(branch.get("checked"))) continue;
+                            if (Boolean.FALSE.equals(branch.get("useSysKeys"))) {
+                                detached++;
+                            } else {
+                                inheriting++;
+                            }
+                        }
+                    }
+                }
+            }
+            if (inheriting + detached > before) scripts++;
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("scriptCount", scripts);
+        out.put("inheritingBranches", inheriting);
+        out.put("detachedBranches", detached);
+        return out;
+    }
+
+    private List<Map<String, Object>> mapList(Object raw) {
+        if (!(raw instanceof List<?> items)) return List.of();
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object item : items) {
+            if (!(item instanceof Map<?, ?> m)) continue;
+            Map<String, Object> copy = new LinkedHashMap<>();
+            m.forEach((k, v) -> copy.put(String.valueOf(k), v));
+            out.add(copy);
+        }
+        return out;
+    }
+
     private Map<String, Object> defaultSettings() {
         Map<String, Object> s = new LinkedHashMap<>();
         s.put("callTimeout", 45);
@@ -964,13 +1232,14 @@ public class BotScriptService {
         s.put("assistantHangup", true);
         s.put("enhancedDetect", true);
         s.put("hangupTime", 8);
-        s.put("backVoice", "none");
-        s.put("backVolume", 18);
+        // The three values the editor offers a fixed list for: a default outside it shows as a blank select or a raw number
+        s.put("backVoice", "无背景音");
+        s.put("backVolume", 0);
         s.put("denoiseLevel", 2);
         s.put("neuralDenoise", true);
         s.put("globalSpeed", 1004);
         s.put("keywordMode", "zh");
-        s.put("asrStartSentence", 500);
+        s.put("asrStartSentence", 1);
         s.put("tvHangup", "off");
         s.put("hotwords", List.of("本科", "志愿", "微信"));
         s.put("waitUserFirst", false);

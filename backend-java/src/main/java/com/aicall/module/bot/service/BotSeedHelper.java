@@ -393,13 +393,14 @@ public class BotSeedHelper {
         s.put("assistantHangup", true);
         s.put("enhancedDetect", true);
         s.put("hangupTime", 8);
-        s.put("backVoice", "office");
-        s.put("backVolume", 18);
+        // The three values the editor offers a fixed list for: a default outside it shows as a blank select or a raw number
+        s.put("backVoice", "无背景音");
+        s.put("backVolume", 0);
         s.put("denoiseLevel", 2);
         s.put("neuralDenoise", true);
         s.put("globalSpeed", 1004);
         s.put("keywordMode", "zh");
-        s.put("asrStartSentence", 500);
+        s.put("asrStartSentence", 1);
         s.put("tvHangup", "off");
         s.put("hotwords", List.of("本科", "高三", "志愿", "微信"));
         s.put("waitUserFirst", false);

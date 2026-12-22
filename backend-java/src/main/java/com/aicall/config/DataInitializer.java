@@ -12,6 +12,7 @@ import com.aicall.module.admin.mapper.ShieldRuleMapper;
 import com.aicall.module.admin.mapper.SipLineMapper;
 import com.aicall.module.admin.mapper.SysUserMapper;
 import com.aicall.module.admin.mapper.VoiceProfileMapper;
+import com.aicall.module.admin.service.DialogueKeywordService;
 import com.aicall.module.admin.service.SystemConfigService;
 import com.aicall.module.bot.service.BotSeedHelper;
 import com.aicall.module.crm.service.CrmAndInboundSeedHelper;
@@ -41,6 +42,7 @@ public class DataInitializer implements ApplicationRunner {
     private final ShieldRuleMapper shieldMapper;
     private final CallBlacklistMapper blacklistMapper;
     private final SystemConfigService configService;
+    private final DialogueKeywordService dialogueKeywordService;
     private final BotSeedHelper botSeedHelper;
     private final DialSeedHelper dialSeedHelper;
     private final CrmAndInboundSeedHelper crmAndInboundSeedHelper;
@@ -60,6 +62,7 @@ public class DataInitializer implements ApplicationRunner {
             ShieldRuleMapper shieldMapper,
             CallBlacklistMapper blacklistMapper,
             SystemConfigService configService,
+            DialogueKeywordService dialogueKeywordService,
             BotSeedHelper botSeedHelper,
             DialSeedHelper dialSeedHelper,
             CrmAndInboundSeedHelper crmAndInboundSeedHelper,
@@ -78,6 +81,7 @@ public class DataInitializer implements ApplicationRunner {
         this.shieldMapper = shieldMapper;
         this.blacklistMapper = blacklistMapper;
         this.configService = configService;
+        this.dialogueKeywordService = dialogueKeywordService;
         this.botSeedHelper = botSeedHelper;
         this.dialSeedHelper = dialSeedHelper;
         this.crmAndInboundSeedHelper = crmAndInboundSeedHelper;
@@ -102,7 +106,7 @@ public class DataInitializer implements ApplicationRunner {
         // Only bootstrap initial accounts when sys_user table is completely empty (never resurrect deleted users!)
         SysUser emp = null;
         if (userMapper.selectCount(null) == 0) {
-            createUser("admin", "系统管理员", "ADMIN", initAdminPwd, "", "", false, "[]");
+            createUser("admin", "系统管理员", "SUPER_ADMIN", initAdminPwd, "", "", false, "[]");
             if (!isProd) {
                 emp = createUser("zhangsan", "张顾问", "EMPLOYEE", "123456", "10004_1001", "13800138001", true, "[\"A\",\"B\"]");
             }
@@ -166,7 +170,7 @@ public class DataInitializer implements ApplicationRunner {
                 "sensevoiceUrl", "http://127.0.0.1:8200",
                 "fireredUrl", "",
                 "vadEnergyThreshold", 420,
-                "vadSilenceMs", 650,
+                "vadSilenceMs", 800,
                 "vadAdaptiveEnabled", true
         ));
         configService.seedIfAbsent("tts", mapOf(
@@ -235,6 +239,7 @@ public class DataInitializer implements ApplicationRunner {
                 "autoAdvertise", true,
                 "advertiseHost", ""
         ));
+        dialogueKeywordService.seedIfAbsent();
     }
 
     private void seedLines(Long empId) {
