@@ -47,7 +47,7 @@ services:
       mysql:
         condition: service_healthy
       voice-runtime:
-        condition: service_started
+        condition: service_healthy
     environment:
       SPRING_PROFILES_ACTIVE: prod
       DB_HOST: mysql
@@ -61,8 +61,15 @@ services:
       AICALL_SESSION_SECRET: ${AICALL_SESSION_SECRET:?请先配置 AICALL_SESSION_SECRET}
       AICALL_MASTER_KEY: ${AICALL_MASTER_KEY:?请先配置 AICALL_MASTER_KEY}
       AICALL_INTERNAL_TOKEN: ${AICALL_INTERNAL_TOKEN:?请先配置 AICALL_INTERNAL_TOKEN}
+      AICALL_CHITU_WEBHOOK_TOKEN: ${AICALL_CHITU_WEBHOOK_TOKEN:-}
       AICALL_INIT_ADMIN_PASSWORD: ${AICALL_INIT_ADMIN_PASSWORD:?请先配置初始管理员密码}
       TZ: Asia/Shanghai
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8080 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
 
   web:
     build:
@@ -70,8 +77,10 @@ services:
       dockerfile: deploy/Dockerfile.web
     restart: unless-stopped
     depends_on:
-      - backend-java
-      - voice-runtime
+      backend-java:
+        condition: service_healthy
+      voice-runtime:
+        condition: service_healthy
     ports:
       - "${WEB_PORT:-8088}:80"
 

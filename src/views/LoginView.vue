@@ -90,15 +90,18 @@ function fillRole(u: 'admin' | 'zhangsan') {
   password.value = u === 'admin' ? 'admin123456' : '123456'
 }
 
-function resolveSafeRedirect(isAdmin: boolean): string {
+function resolveSafeRedirect(profile: { isAdmin: boolean; isSuperAdmin?: boolean; role?: string }): string {
+  const isSuper = Boolean(profile.isSuperAdmin || profile.role === 'SUPER_ADMIN')
   const raw = typeof route.query.redirect === 'string' ? route.query.redirect : ''
   if (raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/login')) {
-    if (raw.startsWith('/admin') && !isAdmin) {
+    if (raw.startsWith('/admin') && !profile.isAdmin) {
       return '/bot/botview'
     }
     return raw
   }
-  return isAdmin ? '/admin/monitor' : '/bot/botview'
+  if (isSuper) return '/admin/monitor'
+  if (profile.isAdmin) return '/admin/users'
+  return '/bot/botview'
 }
 
 async function handleLogin() {
@@ -114,7 +117,7 @@ async function handleLogin() {
   try {
     const profile = await appStore.login(account.value.trim(), password.value)
     ElMessage.success(`欢迎回来，${profile.displayName}`)
-    router.push(resolveSafeRedirect(profile.isAdmin))
+    router.push(resolveSafeRedirect(profile))
   } catch (e) {
     ElMessage.error((e as Error).message || '登录失败')
   } finally {

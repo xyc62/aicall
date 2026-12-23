@@ -1,6 +1,8 @@
 package com.aicall.module.dial.ws;
 
+import com.aicall.module.admin.entity.SysTenant;
 import com.aicall.module.admin.entity.SysUser;
+import com.aicall.module.admin.service.TenantService;
 import com.aicall.module.admin.service.UserQueryService;
 import com.aicall.security.AuthUser;
 import com.aicall.security.SessionTokenService;
@@ -27,17 +29,20 @@ public class WebSocketConfig implements WebSocketConfigurer {
     private final CallWebSocketHandler callWsHandler;
     private final SessionTokenService tokenService;
     private final UserQueryService userQueryService;
+    private final TenantService tenantService;
     private final String[] allowedOriginPatterns;
 
     public WebSocketConfig(
             CallWebSocketHandler callWsHandler,
             SessionTokenService tokenService,
             UserQueryService userQueryService,
+            TenantService tenantService,
             @Value("${aicall.cors.allowed-origins:http://127.0.0.1:5173,http://localhost:5173}") String allowedOrigins
     ) {
         this.callWsHandler = callWsHandler;
         this.tokenService = tokenService;
         this.userQueryService = userQueryService;
+        this.tenantService = tenantService;
         String[] parsed = Arrays.stream(allowedOrigins.split(","))
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
@@ -80,6 +85,13 @@ public class WebSocketConfig implements WebSocketConfigurer {
             if (parsed.tokenVersion() != currentVer) {
                 response.setStatusCode(HttpStatus.UNAUTHORIZED);
                 return false;
+            }
+            if (!"SUPER_ADMIN".equalsIgnoreCase(user.getRole())) {
+                SysTenant tenant = tenantService.findByIdCached(user.getTenantId());
+                if (!tenantService.isTenantActive(tenant)) {
+                    response.setStatusCode(HttpStatus.FORBIDDEN);
+                    return false;
+                }
             }
             attributes.put(CallWebSocketHandler.ATTR_AUTH_USER, new AuthUser(
                     user.getId(),

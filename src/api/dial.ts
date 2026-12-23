@@ -10,6 +10,7 @@ export interface DialLeadItem {
   varsJson: string
   status: string
   retryCount: number
+  nextRetryAt?: string
   lastCallUuid: string
   createdAt: string
 }
@@ -20,6 +21,7 @@ export interface DialLeadBatch {
   taskName: string
   total: number
   pending: number
+  retrying?: number
   done: number
   blocked: number
   createdAt: string
@@ -29,11 +31,18 @@ export interface DialTaskView {
   id: number
   code: string
   name: string
+  ownerUserId?: number | null
+  ownerName?: string
   scriptId: number
   script: string
   lineId: number | null
   line: string
   status: 'running' | 'paused'
+  pauseReason?: string
+  scheduleStart?: string
+  scheduleEnd?: string
+  maxRetry?: number
+  retryIntervalMin?: number
   concurrency: number
   activeCalls: number
   total: number
@@ -43,10 +52,23 @@ export interface DialTaskView {
   updatedAt: string
 }
 
+export interface DialTaskLineOption {
+  id: number
+  name: string
+  enabled: boolean
+  dialMode?: DialMode
+  ownerUserId?: number | null
+  ownerName?: string
+  registered?: boolean
+  concurrencyLimit: number
+  mediaTransport: string
+}
+
 export interface DialTaskListResponse {
   tasks: DialTaskView[]
   scripts: { id: number; name: string; enabled: boolean }[]
-  lines: { id: number; name: string; enabled: boolean; concurrencyLimit: number; mediaTransport: string }[]
+  lines: DialTaskLineOption[]
+  recommendedLineId?: number | null
   tenantMaxConcurrency?: number
   tenantActiveCalls?: number
 }
@@ -137,6 +159,12 @@ export const dialApi = {
   deleteLead(id: number) {
     return apiRequest<{ deleted: boolean }>(`/api/v1/dial/leads/${id}`, { method: 'DELETE' })
   },
+  bindBatchToTask(payload: { batchNo: string; taskId: number }) {
+    return apiRequest<{ batchNo: string; taskId: number; bound: number; duplicateSkipped: number }>(
+      '/api/v1/dial/leads/bind-task',
+      { method: 'POST', body: payload }
+    )
+  },
   listTasks() {
     return apiRequest<DialTaskListResponse>('/api/v1/dial/tasks')
   },
@@ -145,9 +173,18 @@ export const dialApi = {
     scriptId: number
     lineId?: number | null
     concurrency: number
+    scheduleStart?: string
+    scheduleEnd?: string
+    maxRetry?: number
+    retryIntervalMin?: number
+    bindBatchNo?: string
     initialLeadsText?: string
   }) {
-    return apiRequest<{ task: DialTaskView; importSummary?: Record<string, unknown> }>('/api/v1/dial/tasks', {
+    return apiRequest<{
+      task: DialTaskView
+      importSummary?: Record<string, unknown>
+      bindSummary?: Record<string, unknown>
+    }>('/api/v1/dial/tasks', {
       method: 'POST',
       body: payload
     })

@@ -34,7 +34,7 @@
     <!-- 筛选与明细 -->
     <div class="app-card list-card" v-loading="loading">
       <div class="filter-bar">
-        <el-input v-model="filters.q" placeholder="搜索号码、姓名、UUID 或备注..." clearable style="max-width: 240px" @keyup.enter="onFilterChange" />
+        <el-input v-model="filters.q" placeholder="搜索号码、姓名、UUID、CallID 或备注..." clearable style="max-width: 260px" @keyup.enter="onFilterChange" />
         <el-select v-model="filters.grade" clearable placeholder="全部意向" style="width: 145px" @change="onFilterChange">
           <el-option value="A" label="A类(较强)" />
           <el-option value="B" label="B类(一般)" />
@@ -51,10 +51,18 @@
       </div>
 
       <el-table v-if="!appStore.isMobile" :data="records" stripe style="width: 100%" empty-text="暂无通话记录，可在「正在呼叫」发起外呼后回看">
-        <el-table-column label="号码 / 客户" min-width="165">
+        <el-table-column label="号码 / 客户" min-width="185">
           <template #default="{ row }">
             <div class="tabular" style="font-weight: 600">{{ row.phone }}</div>
             <div class="sub-line">{{ row.customerName || '未知客户' }} · {{ row.direction === 'inbound' ? '呼入' : '呼出' }}</div>
+            <div
+              v-if="row.externalCallId"
+              class="callid-line tabular"
+              :title="`点击复制外部 CallID：${row.externalCallId}`"
+              @click.stop="copyCallId(row.externalCallId)"
+            >
+              CallID: {{ row.externalCallId }}
+            </div>
           </template>
         </el-table-column>
         <el-table-column prop="scriptName" label="话术 / 任务" min-width="180" show-overflow-tooltip>
@@ -97,6 +105,13 @@
             <el-tag :type="gradeType(row.grade)" size="small">{{ row.grade }}</el-tag>
           </div>
           <div class="m-sub">{{ row.scriptName }} · {{ formatDur(row.durationSec) }} · {{ row.rounds }}轮</div>
+          <div
+            v-if="row.externalCallId"
+            class="m-sub callid-line tabular"
+            @click.stop="copyCallId(row.externalCallId)"
+          >
+            CallID: {{ row.externalCallId }}
+          </div>
           <div class="m-sub" v-if="row.outcome">原因：{{ row.outcome }}</div>
           <div class="m-foot">
             <span class="tabular m-sub">{{ row.createdAt }}</span>
@@ -131,6 +146,14 @@
           <div class="detail-meta">
             <strong>{{ detailRecord.customerName || '客户' }} · <span class="tabular">{{ detailRecord.phone }}</span></strong>
             <span class="sub-line">{{ detailRecord.scriptName }} · 时长 {{ formatDur(detailRecord.durationSec) }} · {{ detailRecord.rounds }} 轮</span>
+            <span
+              v-if="detailRecord.externalCallId"
+              class="callid-line tabular"
+              title="点击复制外部 CallID"
+              @click="copyCallId(detailRecord.externalCallId)"
+            >
+              CallID: {{ detailRecord.externalCallId }}
+            </span>
             <span v-if="detailRecord.outcome" class="sub-line">结束原因：{{ detailRecord.outcome }}</span>
           </div>
           <div class="detail-ops">
@@ -318,6 +341,28 @@ const filteredDetailTurns = computed(() => {
       : isKbOrFallbackTrace(t.decisionTrace)
   })
 })
+
+async function copyCallId(id?: string) {
+  if (!id) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(id)
+    } else {
+      const ta = document.createElement('textarea')
+      ta.value = id
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      if (!ok) throw new Error('copy failed')
+    }
+    ElMessage.success(`已复制 CallID：${id}`)
+  } catch {
+    ElMessage.warning('复制失败，请手动选中复制')
+  }
+}
 
 function toggleRawTrace(turnId: number) {
   const next = new Set(expandedTraceIds.value)
@@ -624,6 +669,19 @@ onMounted(loadRecords)
   text-align: left;
 }
 .mobile-list { display: flex; flex-direction: column; gap: 10px; }
+.callid-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--app-text-muted);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.callid-line:hover {
+  color: var(--app-primary);
+}
 .pager-bar {
   margin-top: 14px;
   display: flex;

@@ -47,6 +47,13 @@ public class DialController {
         return R.ok(Map.of("deleted", true));
     }
 
+    @PostMapping("/dial/leads/bind-task")
+    public R<Map<String, Object>> bindBatchToTask(@RequestBody Map<String, Object> body, HttpServletRequest req) {
+        String batchNo = body != null && body.get("batchNo") != null ? String.valueOf(body.get("batchNo")) : "";
+        Long taskId = parseOptionalLong(body != null ? body.get("taskId") : null);
+        return R.ok(dialService.bindBatchToTask(AuthContext.get(req), batchNo, taskId));
+    }
+
     // ==================== Tasks (多任务呼叫) ====================
 
     @GetMapping("/dial/tasks")

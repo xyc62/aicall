@@ -43,6 +43,8 @@ aicall:
   voice-runtime:
     base-url: ${VOICE_RUNTIME_URL:http://127.0.0.1:8090}
     timeout-ms: 12000
+  chitu:
+    webhook-token: ${AICALL_CHITU_WEBHOOK_TOKEN:}
 
 logging:
   level:

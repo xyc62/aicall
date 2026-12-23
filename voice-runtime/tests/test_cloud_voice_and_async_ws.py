@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
 import sys
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app import cloud_voice, media_gateway
+from app import main as voice_main
 from app.cloud_voice import (
     AliyunNlsTokenCache,
     QianwenTtsPool,
@@ -30,6 +32,7 @@ from app.cloud_voice import (
 )
 from app.main import INTERNAL_TOKEN, create_app
 from app.media_gateway import cleanup_old_recordings
+from app.state import RuntimeState
 from test_anti_jump_engine import _sample_compiled_graph
 
 
@@ -179,6 +182,90 @@ def test_cleanup_old_recordings_retention_and_cap(tmp_path: Path):
     assert removed == 3  # 1 expired + 2 oldest over cap
     remaining = sorted(p.name for p in tmp_path.glob("*.wav"))
     assert remaining == ["fresh-2.wav", "fresh-3.wav"]
+
+
+def _aged_wav(folder: Path, name: str, age_sec: float) -> Path:
+    f = folder / name
+    f.write_bytes(b"RIFF" + name.encode("ascii"))
+    ts = time.time() - age_sec
+    os.utime(f, (ts, ts))
+    return f
+
+
+def test_cleanup_old_recordings_one_hour_retention_keeps_fresh_and_active(tmp_path: Path):
+    """Local WAVs are a short-lived fallback: after one hour they go, recent and in-call recordings stay."""
+    _aged_wav(tmp_path, "two-hours-old.wav", 2 * 3600)
+    _aged_wav(tmp_path, "sixty-five-min.wav", 65 * 60)
+    _aged_wav(tmp_path, "thirty-min.wav", 30 * 60)
+    _aged_wav(tmp_path, "just-ended.wav", 5)
+    # Old by mtime, but the call is still running so its recorder must not be pulled out from under it
+    _aged_wav(tmp_path, "live-call.wav", 3 * 3600)
+
+    removed = cleanup_old_recordings(retention_seconds=3600, recordings_dir=tmp_path, active_uuids={"live-call"})
+
+    assert removed == 2
+    assert sorted(p.name for p in tmp_path.glob("*.wav")) == ["just-ended.wav", "live-call.wav", "thirty-min.wav"]
+
+
+def test_cleanup_old_recordings_retention_seconds_overrides_days_and_clamps(tmp_path: Path):
+    """retention_seconds wins over retention_days and is floored at one second."""
+    _aged_wav(tmp_path, "two-hours-old.wav", 2 * 3600)
+
+    # One hour of retention decides, although retention_days=30 on its own would have kept the file
+    assert cleanup_old_recordings(retention_days=30, retention_seconds=3600, recordings_dir=tmp_path) == 1
+    assert not (tmp_path / "two-hours-old.wav").exists()
+
+    _aged_wav(tmp_path, "three-sec.wav", 3)
+    _aged_wav(tmp_path, "brand-new.wav", 0.1)
+
+    # A zero or negative retention is clamped to 1s instead of expiring everything, including brand-new files
+    assert cleanup_old_recordings(retention_days=0, retention_seconds=-5, recordings_dir=tmp_path) == 1
+    assert not (tmp_path / "three-sec.wav").exists()
+    assert (tmp_path / "brand-new.wav").exists()
+
+
+def test_recording_retention_defaults_to_one_hour_and_honours_env(monkeypatch: pytest.MonkeyPatch):
+    var = "AICALL_RECORDING_RETENTION_SECONDS"
+    original = os.environ.get(var)
+    try:
+        monkeypatch.delenv(var, raising=False)
+        assert importlib.reload(voice_main).RECORDING_RETENTION_SECONDS == 3600
+
+        monkeypatch.setenv(var, "900")
+        assert importlib.reload(voice_main).RECORDING_RETENTION_SECONDS == 900
+
+        # Never shorter than a minute, whatever the environment says
+        monkeypatch.setenv(var, "5")
+        assert importlib.reload(voice_main).RECORDING_RETENTION_SECONDS == 60
+    finally:
+        # Hand the module back exactly as the other tests found it
+        if original is None:
+            monkeypatch.delenv(var, raising=False)
+        else:
+            monkeypatch.setenv(var, original)
+        importlib.reload(voice_main)
+
+
+async def test_runtime_sweep_uses_one_hour_retention_and_protects_active_calls(monkeypatch: pytest.MonkeyPatch):
+    """The maintenance loop must sweep with the seconds-based retention (no longer by days), skipping live calls."""
+    sweeps: list[dict[str, Any]] = []
+
+    def spy_cleanup(**kwargs: Any) -> int:
+        sweeps.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(voice_main, "cleanup_old_recordings", spy_cleanup)
+    state = RuntimeState()
+    state.active_calls["call-live-1"] = {}
+    state.active_calls["call-live-2"] = {}
+
+    await voice_main._cleanup_expired_recordings(state)
+
+    assert len(sweeps) == 1
+    assert sweeps[0] == {
+        "retention_seconds": voice_main.RECORDING_RETENTION_SECONDS,
+        "active_uuids": {"call-live-1", "call-live-2"},
+    }
 
 
 def _stub_fast_http_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:

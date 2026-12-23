@@ -413,6 +413,7 @@ class SipRtpProtocol(asyncio.DatagramProtocol):
         self._last_sent_at = 0.0
         self._playback = {"start": 0.0, "dur": 0.0}
         self._vad_buf = bytearray()
+        self._vad_preroll: deque[bytes] = deque(maxlen=12)  # 240ms ring pre-roll so quiet initial syllables are preserved
         self._rx_carry = bytearray()    # inbound PCM left over below one 20 ms frame, until it makes a whole one
         self._vad_silence_ms = 0
         self._turn_open = False          # a customer turn is being collected
@@ -452,6 +453,7 @@ class SipRtpProtocol(asyncio.DatagramProtocol):
         self._speech_sent_at = 0.0
         self._speech_started_at = 0.0
         self._vad_buf.clear()
+        self._vad_preroll.clear()
         self._rx_carry.clear()
         self._queued_utterance.clear()
         self._queued_started_at = 0.0
@@ -789,6 +791,12 @@ class SipRtpProtocol(asyncio.DatagramProtocol):
             if self._turn_open:
                 self._vad_buf.extend(pcm16)
             else:
+                if not self._onset_buf and self._vad_preroll:
+                    quiet_line = self._vad_noise_floor is None or self._vad_noise_floor < 80.0
+                    if quiet_line and any(pcm16_rms(pre) >= 40 for pre in self._vad_preroll):
+                        for pre in self._vad_preroll:
+                            self._onset_buf.extend(pre)
+                    self._vad_preroll.clear()
                 self._onset_buf.extend(pcm16)
                 self._onset_window.append(20)
                 if sum(self._onset_window) >= VAD_ONSET_MS:
@@ -808,6 +816,8 @@ class SipRtpProtocol(asyncio.DatagramProtocol):
             self._vad_silence_ms += 20
             if self._vad_silence_ms >= VAD_ONSET_HOLD_MS:
                 self._onset_buf.clear()
+            if not self._onset_buf:
+                self._vad_preroll.append(pcm16)
 
         if self._turn_open and len(self._vad_buf) >= PCM_RATE * 2 * VAD_MAX_TURN_SEC:
             self._dispatch_utterance(call_uuid)  # one turn never runs longer than the cap
@@ -1810,6 +1820,8 @@ class SipLineAgent(asyncio.DatagramProtocol):
         if self.dialog is not dlg or dlg.ending:
             return
         rtp = self.rtp
+        if dlg.sip_call_id:
+            self.call_executor.bind_external_alias(dlg.call_uuid, dlg.sip_call_id)
         await self.call_executor.mark_media_connected(
             dlg.call_uuid,
             speak=rtp.send_pcm if rtp is not None else None,

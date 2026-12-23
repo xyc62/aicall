@@ -22,7 +22,7 @@ public class SecretCryptoService {
     private static final int GCM_TAG_BITS = 128;
 
     private static final Set<String> SECRET_EXACT_OR_SUFFIX = Set.of(
-            "password", "apikey", "apisecret", "authtoken", "nlstoken",
+            "password", "apikey", "apisecret", "authtoken", "nlstoken", "webhooktoken",
             "accesskeyid", "accesskeysecret", "secretkey", "secretid", "clientsecret", "secret"
     );
 

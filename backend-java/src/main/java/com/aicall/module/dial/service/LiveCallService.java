@@ -1,6 +1,7 @@
 package com.aicall.module.dial.service;
 
 import com.aicall.bridge.ChituCtiClient;
+import com.aicall.bridge.ChituNativeCtiWsClient;
 import com.aicall.bridge.InfraSyncService;
 import com.aicall.bridge.VoiceRuntimeClient;
 import com.aicall.common.BizException;
@@ -25,6 +26,8 @@ import com.aicall.module.integration.service.PushIntegrationService;
 import com.aicall.security.AuthUser;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -50,10 +53,33 @@ public class LiveCallService {
     private static final int MAX_SEEN_EVENT_IDS = 256;
     private static final long STALE_TALKING_SECONDS = 900L;
     private static final long STALE_RINGING_SECONDS = 60L;
+    /**
+     * How long after a call ended here a CTI release (515) or recording (589 / 519) event may still be matched to it
+     * by extension and peer number: CTI usually reports these right around the moment the call finishes here.
+     */
+    private static final long CTI_ENDED_CALL_MATCH_WINDOW_SEC = 120L;
+    /** Recording addresses learned from CTI events are kept a little longer than the recording sync looks back. */
+    private static final long CTI_RECORDING_MEMORY_TTL_MS = 25 * 3600_000L;
+    /**
+     * Chitu 6.0.x hangupCause values of the「呼叫失败」family: CTI has released the call for a stated reason, so a call
+     * that is still ringing here can never be answered and is ended at once.
+     */
+    static final Set<String> CTI_EARLY_RELEASE_CAUSES = Set.of(
+            "CALL_REJECTED", "NO_ANSWER", "NO_USER_RESPONSE", "USER_BUSY", "UNALLOCATED_NUMBER",
+            "NO_ROUTE_DESTINATION", "USER_NOT_REGISTERED", "TIMEOUT", "CALL_FAILED",
+            "NORMAL_TEMPORARY_FAILURE", "NORMAL_UNSPECIFIED", "RECOVERY_ON_TIMER_EXPIRE");
+
+    public static final int DEFAULT_UNANSWERED_COOLDOWN_SEC = 5;
+    public static final int DEFAULT_ANSWERED_COOLDOWN_SEC = 10;
 
     private final Map<String, LiveCallState> liveCalls = new ConcurrentHashMap<>();
     private final Map<String, String> externalToInternalUuid = new ConcurrentHashMap<>();
     private final Map<Long, LocalDateTime> lastCallEndByOwner = new ConcurrentHashMap<>();
+    private final Map<Long, LocalDateTime> lineCooldownUntil = new ConcurrentHashMap<>();
+    /** callUuid -> remote recording address the CTI announced (589 / 519 / 515) for that call. */
+    private final ConcurrentHashMap<String, NotedRecording> ctiRecordingUrls = new ConcurrentHashMap<>();
+
+    private record NotedRecording(String url, long notedAtMs) {}
 
     private final CallRecordMapper recordMapper;
     private final CallTurnMapper turnMapper;
@@ -66,10 +92,12 @@ public class LiveCallService {
     private final PushIntegrationService pushIntegrationService;
     private final VoiceRuntimeClient runtimeClient;
     private final ChituCtiClient chituCtiClient;
+    private final ChituNativeCtiWsClient chituNativeCtiWsClient;
     private final InfraSyncService infraSyncService;
     private final CallWebSocketHandler wsHandler;
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
+    private ChituNativeCtiWsClient.CtiEventListener ctiEventListener;
 
     public LiveCallService(
             CallRecordMapper recordMapper,
@@ -83,6 +111,7 @@ public class LiveCallService {
             PushIntegrationService pushIntegrationService,
             VoiceRuntimeClient runtimeClient,
             ChituCtiClient chituCtiClient,
+            ChituNativeCtiWsClient chituNativeCtiWsClient,
             InfraSyncService infraSyncService,
             CallWebSocketHandler wsHandler,
             JdbcTemplate jdbcTemplate,
@@ -99,10 +128,31 @@ public class LiveCallService {
         this.pushIntegrationService = pushIntegrationService;
         this.runtimeClient = runtimeClient;
         this.chituCtiClient = chituCtiClient;
+        this.chituNativeCtiWsClient = chituNativeCtiWsClient;
         this.infraSyncService = infraSyncService;
         this.wsHandler = wsHandler;
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
+    }
+
+    /**
+     * Subscribes to the CTI call events once this service is built. The listener is registered here rather than
+     * injected anywhere: the CTI WebSocket client is created below this service, so wiring it to a listener through
+     * constructors would close a bean cycle.
+     */
+    @PostConstruct
+    public void registerCtiEventListener() {
+        if (ctiEventListener != null) return;
+        ctiEventListener = this::onCtiCallEvent;
+        chituNativeCtiWsClient.addCtiEventListener(ctiEventListener);
+    }
+
+    @PreDestroy
+    public void unregisterCtiEventListener() {
+        if (ctiEventListener != null) {
+            chituNativeCtiWsClient.removeCtiEventListener(ctiEventListener);
+            ctiEventListener = null;
+        }
     }
 
     public static class LiveCallState {
@@ -116,6 +166,8 @@ public class LiveCallService {
         public String direction = "outbound";
         public volatile String dialMode = "sim";
         public volatile String externalCallId = "";
+        /** The callId Chitu itself assigned to the call, once a CTI event (505 / 506 / 588 / 515) reported it. */
+        public volatile String ctiCallId = "";
         public volatile boolean mediaAttached = false;
         public volatile boolean ctiHangupSent = false;
         public final Set<String> externalAliases = ConcurrentHashMap.newKeySet();
@@ -175,6 +227,34 @@ public class LiveCallService {
         LocalDateTime lastEnd = lastCallEndByOwner.get(ownerUserId);
         if (lastEnd == null) return false;
         return Duration.between(lastEnd, LocalDateTime.now()).getSeconds() < intervalSec;
+    }
+
+    public void markLineCooldown(Long lineId, int seconds) {
+        if (lineId == null || seconds <= 0) return;
+        LocalDateTime until = LocalDateTime.now().plusSeconds(seconds);
+        lineCooldownUntil.merge(lineId, until, (oldVal, newVal) -> oldVal.isAfter(newVal) ? oldVal : newVal);
+    }
+
+    public boolean isLineInCooldown(Long lineId) {
+        return lineCooldownRemainingSec(lineId) > 0;
+    }
+
+    public long lineCooldownRemainingSec(Long lineId) {
+        if (lineId == null) return 0L;
+        LocalDateTime until = lineCooldownUntil.get(lineId);
+        if (until == null) return 0L;
+        long ms = Duration.between(LocalDateTime.now(), until).toMillis();
+        if (ms <= 0L) {
+            lineCooldownUntil.remove(lineId, until);
+            return 0L;
+        }
+        return (ms + 999L) / 1000L;
+    }
+
+    public void clearLineCooldown(Long lineId) {
+        if (lineId != null) {
+            lineCooldownUntil.remove(lineId);
+        }
     }
 
     public int countActiveCallsTotal(Long tenantId) {
@@ -397,46 +477,325 @@ public class LiveCallService {
         return st;
     }
 
+    /** Binds the external id the dial step learned (SIP Call-ID, CRM callId); an id the CTI already reported wins. */
     public void bindExternalCallId(LiveCallState st, String dialMode, String externalCallId) {
         if (st == null) return;
         String safeMode = normalizeDialMode(dialMode);
         String safeExt = truncate(externalCallId == null ? "" : externalCallId.trim(), 64);
+        boolean persist = false;
         synchronized (st) {
             st.dialMode = safeMode;
-            st.externalCallId = safeExt;
+            // A CTI event can arrive before the dial step returns: the callId Chitu reported stays primary
+            if (!safeExt.isEmpty() && st.ctiCallId.isEmpty()) {
+                st.externalCallId = safeExt;
+                persist = true;
+            }
         }
         if (!safeExt.isEmpty()) {
             st.externalAliases.add(safeExt);
             externalToInternalUuid.put(safeExt, st.uuid);
-            jdbcTemplate.update("UPDATE call_record SET external_call_id = ? WHERE call_uuid = ?", safeExt, st.uuid);
+            if (persist) {
+                jdbcTemplate.update("UPDATE call_record SET external_call_id = ? WHERE call_uuid = ?", safeExt, st.uuid);
+            }
         }
     }
 
     /**
-     * Bind an additional external alias (e.g. FreeSWITCH call_uuid from audiows meta.call_id)
-     * without clobbering an existing CRM callId already stored on st.externalCallId, and mark
-     * mediaAttached=true so subsequent concurrent calls cannot hijack this session.
+     * Bind an external call ID from Chitu audiows meta.call_id (FreeSWITCH call_uuid) and mark mediaAttached=true.
+     * It becomes the primary externalCallId (and call_record.external_call_id), keeping any previous one routable
+     * in externalAliases/externalToInternalUuid for routing & hang-up — unless the CTI events have already told us
+     * the callId Chitu itself assigned (see {@link #onCtiCallEvent}): that one stays primary, because it is what
+     * the Chitu query API keys on, and the FreeSWITCH id is only kept as another alias.
      */
     public void addExternalAlias(LiveCallState st, String dialMode, String aliasCallId) {
         if (st == null) return;
         String safeMode = normalizeDialMode(dialMode);
         String safeAlias = truncate(aliasCallId == null ? "" : aliasCallId.trim(), 64);
-        boolean shouldPersistPrimary = false;
+        String previousPrimary = "";
+        boolean promoted = false;
         synchronized (st) {
             st.dialMode = safeMode;
             st.mediaAttached = true;
-            if (!safeAlias.isEmpty() && (st.externalCallId == null || st.externalCallId.isBlank())) {
+            if (!safeAlias.isEmpty() && st.ctiCallId.isEmpty()) {
+                previousPrimary = st.externalCallId == null ? "" : st.externalCallId.trim();
                 st.externalCallId = safeAlias;
-                shouldPersistPrimary = true;
+                promoted = true;
             }
+        }
+        if (!previousPrimary.isEmpty() && !previousPrimary.equals(safeAlias)) {
+            st.externalAliases.add(previousPrimary);
+            externalToInternalUuid.put(previousPrimary, st.uuid);
         }
         if (!safeAlias.isEmpty()) {
             st.externalAliases.add(safeAlias);
             externalToInternalUuid.put(safeAlias, st.uuid);
-            if (shouldPersistPrimary) {
+            if (promoted) {
                 jdbcTemplate.update("UPDATE call_record SET external_call_id = ? WHERE call_uuid = ?", safeAlias, st.uuid);
             }
         }
+    }
+
+    // ==================== Chitu CTI call events (8097 WebSocket: 505 / 506 / 515 / 519 / 588 / 589) ====================
+
+    /**
+     * CTI call event, delivered by {@link ChituNativeCtiWsClient} off the WebSocket reader (never on it).
+     *
+     * 505 / 506 / 588 carry the callId Chitu assigned to the call; it becomes the call's primary external id, the
+     * previous one staying routable as an alias. 589 / 519 / 515 carry the recording file, whose remote address is
+     * kept for the call. 515 additionally ends a call that is still ringing as soon as CTI says why it failed,
+     * instead of leaving it to the ringing timeout.
+     */
+    public void onCtiCallEvent(ChituNativeCtiWsClient.CtiCallEvent event) {
+        if (event == null) return;
+        try {
+            switch (event.messageId()) {
+                case 505, 506, 588 -> {
+                    if (event.callId() == null || event.callId().isBlank()) break;
+                    LiveCallState st = findCallForCtiEvent(event, false);
+                    if (st != null) alignExternalCallId(st, event.callId());
+                }
+                case 589, 519 -> captureCtiRecording(event, findCallForCtiEvent(event, true));
+                case 515 -> handleCtiCallRelease(event);
+                default -> {
+                    // 4500 (seat logged out elsewhere / closed) names a seat, not a call: nothing to update here
+                }
+            }
+        } catch (Exception ex) {
+            log.warn("Chitu CTI event {} could not be applied: {}", event.messageId(), ex.toString());
+        }
+    }
+
+    /**
+     * Live call a CTI event is about, or null. The callId the event carries is tried first against the primary and
+     * alias external ids of the live calls; {@code includeEnded} also accepts a call that has just ended, since CTI
+     * reports a release (515) or a recording file (589 / 519) right around the moment the call finishes here.
+     * Failing that, the event's seat / extension and peer number are matched against the live calls.
+     */
+    private LiveCallState findCallForCtiEvent(ChituNativeCtiWsClient.CtiCallEvent event, boolean includeEnded) {
+        String callId = event.callId() == null ? "" : event.callId().trim();
+        if (!callId.isEmpty()) {
+            LiveCallState active = findActiveByExternalCallId(callId);
+            if (active != null) return active;
+            if (includeEnded) {
+                String internalUuid = externalToInternalUuid.get(callId);
+                LiveCallState ended = internalUuid == null ? null : liveCalls.get(internalUuid);
+                if (ended != null && ended.intention == 9) return ended;
+            }
+        }
+        return findCallByCtiExtAndPeer(event.tenantId(), event.extension(), event.agentDn(), event.otherDn(), includeEnded);
+    }
+
+    /**
+     * Ringing or talking call that a CTI event naming seat {@code agentDn} / {@code extension} and the peer
+     * {@code otherDn} is about, or null when none is. Both SIP (sip_rtp) and Chitu WebSocket (chitu_ws) lines take
+     * part; a simulated call has no CTI call behind it and is never matched.
+     */
+    public LiveCallState findActiveByCtiExtAndPeer(String extension, String agentDn, String otherDn) {
+        return findCallByCtiExtAndPeer("", extension, agentDn, otherDn, false);
+    }
+
+    /**
+     * Same match; with {@code includeEnded} a call that ended within the last two minutes is returned when no live
+     * call matches. Requires seat/extension info (never matches cross-tenant by phone alone) and enforces tenantId
+     * prefix agreement when the event carries a non-empty tenantId.
+     */
+    private LiveCallState findCallByCtiExtAndPeer(
+            String eventTenantId, String extension, String agentDn, String otherDn, boolean includeEnded
+    ) {
+        if (normalizePhoneDigits(otherDn).length() < 5) return null;
+        String eventExt = extension == null ? "" : extension.trim();
+        String eventAgent = agentDn == null ? "" : agentDn.trim();
+        if (eventExt.isEmpty() && eventAgent.isEmpty()) return null;
+        String safeEventTenant = eventTenantId == null ? "" : eventTenantId.trim();
+        LocalDateTime now = LocalDateTime.now();
+
+        record Candidate(LiveCallState state, int rank) {}
+        List<Candidate> live = new ArrayList<>();
+        List<Candidate> ended = new ArrayList<>();
+        for (LiveCallState st : liveCalls.values()) {
+            boolean isLive = st.intention == 0 || st.intention == 2;
+            boolean justEnded = st.intention == 9 && st.endedAt != null
+                    && Duration.between(st.endedAt, now).getSeconds() <= CTI_ENDED_CALL_MATCH_WINDOW_SEC;
+            if (!isLive && !(includeEnded && justEnded)) continue;
+            if ("sim".equals(st.dialMode)) continue;
+            if (!phoneMatches(st.phone, otherDn)) continue;
+
+            String[] extSeat = resolveCtiExtAndSeatQuietly(st);
+            if (extSeat == null) continue;
+            if (!safeEventTenant.isEmpty()) {
+                String lineTenant = extractPrefixBeforeUnderscore(extSeat[0]);
+                if (lineTenant.isEmpty()) lineTenant = extractPrefixBeforeUnderscore(extSeat[1]);
+                if (!lineTenant.isEmpty() && !lineTenant.equals(safeEventTenant)) continue;
+            }
+            int rank = ctiExtMatchRank(extSeat[0], extSeat[1], eventExt, eventAgent);
+            if (rank <= 0) continue;
+            (isLive ? live : ended).add(new Candidate(st, rank));
+        }
+        List<Candidate> pool = !live.isEmpty() ? live : ended;
+        if (pool.isEmpty()) return null;
+        pool.sort(Comparator.comparingInt(Candidate::rank).reversed()
+                .thenComparing((Candidate c) -> c.state().startedAt, Comparator.reverseOrder()));
+        return pool.get(0).state();
+    }
+
+    private static String extractPrefixBeforeUnderscore(String raw) {
+        if (raw == null) return "";
+        int idx = raw.indexOf('_');
+        return idx > 0 ? raw.substring(0, idx).trim() : "";
+    }
+
+    /** 2 when the event's seat or extension equals the line's extension or CTI seat, 1 when only up to the tenant prefix, else 0. */
+    private static int ctiExtMatchRank(String lineExt, String ctiSeat, String eventExt, String eventAgent) {
+        int rank = 0;
+        for (String known : new String[]{lineExt, ctiSeat}) {
+            for (String incoming : new String[]{eventExt, eventAgent}) {
+                if (known == null || known.isBlank() || incoming == null || incoming.isBlank()) continue;
+                if (known.trim().equals(incoming.trim())) return 2;
+                if (extMatches(known, incoming)) rank = Math.max(rank, 1);
+            }
+        }
+        return rank;
+    }
+
+    private String[] resolveCtiExtAndSeatQuietly(LiveCallState st) {
+        try {
+            return resolveCtiExtAndSeat(st);
+        } catch (Exception ex) {
+            log.debug("CTI seat of call {} could not be resolved: {}", st.uuid, ex.toString());
+            return null;
+        }
+    }
+
+    /**
+     * Makes {@code ctiCallId} — the callId Chitu reports for the call — the primary external id of {@code st}: whatever
+     * was primary before (SIP Call-ID, FreeSWITCH call_uuid, CRM callId) stays routable as an alias so hang-up and
+     * transfer are unaffected, {@code call_record.external_call_id} is corrected, and「正在呼叫」is refreshed.
+     * Returns whether anything changed.
+     */
+    private boolean alignExternalCallId(LiveCallState st, String ctiCallId) {
+        String safe = truncate(ctiCallId == null ? "" : ctiCallId.trim(), 64);
+        if (safe.isEmpty()) return false;
+        synchronized (st) {
+            String current = st.externalCallId == null ? "" : st.externalCallId.trim();
+            boolean changed = !safe.equals(current);
+            if (changed) {
+                if (!current.isEmpty()) {
+                    st.externalAliases.add(current);
+                    externalToInternalUuid.put(current, st.uuid);
+                }
+                st.externalCallId = safe;
+            }
+            boolean alreadyKnown = safe.equals(st.ctiCallId);
+            st.ctiCallId = safe;
+            if (!changed && alreadyKnown) return false;
+        }
+        st.externalAliases.add(safe);
+        externalToInternalUuid.put(safe, st.uuid);
+        jdbcTemplate.update("UPDATE call_record SET external_call_id = ? WHERE call_uuid = ?", safe, st.uuid);
+        wsHandler.broadcast(st.tenantId, st.ownerUserId, Map.of("type", "call.control", "call", toCallView(st)));
+        log.info("Call {} now carries the Chitu callId {}", st.uuid, safe);
+        return true;
+    }
+
+    /**
+     * Remote recording address the CTI announced (589 / 519 / 515) for a call, or "" when none was received.
+     * The recording sync pass falls back to it when looking the call up by its callId finds nothing.
+     */
+    public String getCtiRecordingUrl(String callUuid) {
+        if (callUuid == null || callUuid.isBlank()) return "";
+        NotedRecording noted = ctiRecordingUrls.get(callUuid);
+        return noted == null ? "" : noted.url();
+    }
+
+    /**
+     * Keeps the remote address of the recording whose file CTI announced. A local WAV that still exists is left in
+     * place (the sync pass swaps it later); once the call has ended and there is nothing to play, the address is
+     * written straight away.
+     */
+    private void captureCtiRecording(ChituNativeCtiWsClient.CtiCallEvent event, LiveCallState st) {
+        if (st == null || event.fileName() == null || event.fileName().isBlank()) return;
+        String audioUrl = chituCtiClient.buildRemoteRecordingUrl(event.fileName());
+        if (audioUrl.isEmpty()) {
+            log.debug("Recording file {} reported by CTI for call {} cannot be used", event.fileName(), st.uuid);
+            return;
+        }
+        ctiRecordingUrls.put(st.uuid, new NotedRecording(audioUrl, System.currentTimeMillis()));
+        if (st.intention == 9) {
+            fillAudioPathIfEmpty(st.uuid, audioUrl);
+        }
+    }
+
+    /** Points {@code call_record.audio_path} at {@code path} while nothing else is there to play. */
+    private void fillAudioPathIfEmpty(String callUuid, String path) {
+        if (callUuid == null || path == null || path.isBlank()) return;
+        jdbcTemplate.update(
+                "UPDATE call_record SET audio_path = ? WHERE call_uuid = ? AND (audio_path IS NULL OR audio_path = '')",
+                truncate(path.trim(), 255), callUuid
+        );
+    }
+
+    /**
+     * 515: CTI released the call. The callId and the recording file it carries are taken over for the call, and a
+     * call that is still ringing here is ended right away with the reason CTI gave.
+     */
+    private void handleCtiCallRelease(ChituNativeCtiWsClient.CtiCallEvent event) {
+        LiveCallState st = findCallForCtiEvent(event, true);
+        if (st == null) return;
+        alignExternalCallId(st, event.callId());
+        captureCtiRecording(event, st);
+
+        String cause = event.hangupCause() == null ? "" : event.hangupCause().trim();
+        String causeUpper = cause.toUpperCase(Locale.ROOT);
+        if (st.intention == 0 && CTI_EARLY_RELEASE_CAUSES.contains(causeUpper)) {
+            String zhReason = ChituCtiClient.mapHangupCauseToZh(cause);
+            endRingingCallOnCtiRelease(st, zhReason.isEmpty() ? "呼叫失败" : zhReason);
+        } else if (st.intention == 9 && ChituCtiClient.isUnretryableHangupCause(cause)) {
+            // If runtime already timed out and scheduled a retry before 515 arrived with UNALLOCATED_NUMBER, cancel the retry
+            String zhReason = ChituCtiClient.mapHangupCauseToZh(cause);
+            if (!zhReason.isEmpty()) {
+                jdbcTemplate.update(
+                        "UPDATE call_record SET outcome = ? WHERE call_uuid = ? AND answered_at IS NULL",
+                        truncate(zhReason, 128), st.uuid
+                );
+            }
+            if (st.leadId != null) {
+                int cancelled = jdbcTemplate.update(
+                        "UPDATE dial_lead SET status = 'done', next_retry_at = NULL, updated_at = ? "
+                                + "WHERE id = ? AND status = 'pending' AND next_retry_at IS NOT NULL",
+                        LocalDateTime.now(), st.leadId
+                );
+                if (cancelled > 0 && st.taskId != null) {
+                    jdbcTemplate.update(
+                            "UPDATE dial_task SET done_count = done_count + 1, updated_at = ? WHERE id = ?",
+                            LocalDateTime.now(), st.taskId
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * Ends a call that is still ringing although CTI has released it: the voice runtime is asked to hang up its
+     * session and the call is finalized with the reason CTI gave, instead of waiting for the ringing timeout.
+     */
+    private void endRingingCallOnCtiRelease(LiveCallState st, String zhReason) {
+        synchronized (st) {
+            if (st.intention != 0) return;
+            // The telephony leg is already gone: no CTI 203 hang-up is to be sent for this call afterwards
+            st.ctiHangupSent = true;
+        }
+        CompletableFuture.runAsync(() -> {
+            try {
+                Map<String, Object> res = runtimeClient.controlLiveCall(st.uuid, Map.of("action", "hangup"));
+                if (res != null && res.get("audioPath") != null) {
+                    fillAudioPathIfEmpty(st.uuid, String.valueOf(res.get("audioPath")));
+                }
+            } catch (Exception ex) {
+                log.debug("Runtime hangup after CTI release skipped for {}: {}", st.uuid, ex.getMessage());
+            }
+        });
+        log.info("Call {} was released by CTI while ringing: {}", st.uuid, zhReason);
+        finalizeCall(st, zhReason, st.grade);
     }
 
     public void markMediaAttached(LiveCallState st) {
@@ -464,6 +823,8 @@ public class LiveCallService {
             case "call.answered" -> {
                 LocalDateTime answeredNow;
                 Map<String, Object> viewSnapshot;
+                String eventExtId = truncate(event.get("externalCallId") == null ? "" : String.valueOf(event.get("externalCallId")).trim(), 64);
+                String persistExtId = "";
                 synchronized (st) {
                     if (isDuplicateEventLocked(st, eventId)) return;
                     if (st.intention != 0) return;
@@ -471,6 +832,11 @@ public class LiveCallService {
                     answeredNow = LocalDateTime.now();
                     st.answeredAt = answeredNow;
                     st.lastActivityAt = answeredNow;
+                    if (!eventExtId.isEmpty() && !eventExtId.equals(internalUuid)
+                            && (st.externalCallId == null || st.externalCallId.isBlank())) {
+                        st.externalCallId = eventExtId;
+                        persistExtId = eventExtId;
+                    }
                     String entryName = String.valueOf(event.getOrDefault("nodeName", "开场白"));
                     appendChatLocked(st, Map.of("type", "divider", "text", nowHms() + " · 客户已接通，进入「" + entryName + "」"));
                     viewSnapshot = toCallViewLocked(st);
@@ -480,6 +846,14 @@ public class LiveCallService {
                         "UPDATE call_record SET status = 'talking', answered_at = ? WHERE call_uuid = ? AND status = 'ringing'",
                         answeredNow, internalUuid
                 );
+                if (!persistExtId.isEmpty()) {
+                    st.externalAliases.add(persistExtId);
+                    externalToInternalUuid.put(persistExtId, internalUuid);
+                    jdbcTemplate.update(
+                            "UPDATE call_record SET external_call_id = ? WHERE call_uuid = ? AND (external_call_id IS NULL OR external_call_id = '')",
+                            persistExtId, internalUuid
+                    );
+                }
                 if (st.taskId != null) {
                     jdbcTemplate.update(
                             "UPDATE dial_task SET connected_count = connected_count + 1, updated_at = ? WHERE id = ?",
@@ -932,6 +1306,9 @@ public class LiveCallService {
             view = toCallViewLocked(st);
         }
         externalToInternalUuid.values().removeIf(v -> v.equals(st.uuid));
+        if (st.lineId != null && !"sim".equals(st.dialMode)) {
+            markLineCooldown(st.lineId, DEFAULT_UNANSWERED_COOLDOWN_SEC);
+        }
         jdbcTemplate.update(
                 "UPDATE call_record SET status = 'ended', outcome = ?, duration_sec = 0, ended_at = ? WHERE call_uuid = ?",
                 safeReason, now, st.uuid
@@ -945,7 +1322,9 @@ public class LiveCallService {
 
     public void finalizeCall(LiveCallState st, String reason, String grade, String audioPath) {
         String safeReason = truncate(reason == null || reason.isBlank() ? "通话结束" : reason, 128);
-        String safeAudioPath = truncate(audioPath == null ? "" : audioPath.trim(), 255);
+        // With no local WAV to point at, the remote recording CTI already announced for the call is used straight away
+        String rawAudioPath = audioPath == null || audioPath.isBlank() ? getCtiRecordingUrl(st.uuid) : audioPath.trim();
+        String safeAudioPath = truncate(rawAudioPath, 255);
         LocalDateTime endedNow = null;
         String finalGrade = "";
         int durSec = 0;
@@ -983,20 +1362,34 @@ public class LiveCallService {
         if (st.ownerUserId != null && st.answeredAt != null) {
             lastCallEndByOwner.put(st.ownerUserId, endedNow);
         }
+        if (st.lineId != null && !"sim".equals(st.dialMode)) {
+            int cooldownSec = st.answeredAt != null ? DEFAULT_ANSWERED_COOLDOWN_SEC : DEFAULT_UNANSWERED_COOLDOWN_SEC;
+            markLineCooldown(st.lineId, cooldownSec);
+        }
 
+        String safeExtId = truncate(st.externalCallId == null ? "" : st.externalCallId.trim(), 64);
         jdbcTemplate.update(
                 "UPDATE call_record SET status = 'ended', outcome = ?, duration_sec = ?, rounds = ?, grade = ?, "
+                        + "external_call_id = CASE WHEN ? <> '' THEN ? ELSE external_call_id END, "
                         + "audio_path = CASE WHEN ? <> '' THEN ? ELSE audio_path END, ended_at = ? WHERE call_uuid = ?",
-                safeReason, durSec, rounds, finalGrade, safeAudioPath, safeAudioPath, endedNow, st.uuid
+                safeReason, durSec, rounds, finalGrade, safeExtId, safeExtId, safeAudioPath, safeAudioPath, endedNow, st.uuid
         );
+        // A CTI event may have aligned the Chitu callId while the call was being finalized: it wins over the id above
+        String alignedCtiCallId = st.ctiCallId == null ? "" : st.ctiCallId;
+        if (!alignedCtiCallId.isEmpty() && !alignedCtiCallId.equals(safeExtId)) {
+            jdbcTemplate.update("UPDATE call_record SET external_call_id = ? WHERE call_uuid = ?", alignedCtiCallId, st.uuid);
+        }
 
         boolean shouldIncrementTaskDone = false;
         if (st.leadId != null) {
-            int updatedLead = jdbcTemplate.update(
-                    "UPDATE dial_lead SET status = 'done', updated_at = ? WHERE id = ? AND status = 'calling'",
-                    endedNow, st.leadId
-            );
-            shouldIncrementTaskDone = updatedLead > 0;
+            boolean scheduledRetry = tryScheduleUnansweredRetry(st, safeReason, durSec, endedNow);
+            if (!scheduledRetry) {
+                int updatedLead = jdbcTemplate.update(
+                        "UPDATE dial_lead SET status = 'done', next_retry_at = NULL, updated_at = ? WHERE id = ? AND status = 'calling'",
+                        endedNow, st.leadId
+                );
+                shouldIncrementTaskDone = updatedLead > 0;
+            }
         } else if (st.taskId != null) {
             shouldIncrementTaskDone = true;
         }
@@ -1053,8 +1446,42 @@ public class LiveCallService {
         hookPayload.put("chatList", view.get("chatList"));
         hookPayload.put("endedAt", endedNow.toString());
         pushIntegrationService.dispatchPostCallAsync(
-                st.tenantId, st.ownerUserId, hookPayload, st.answeredAt != null || durSec > 0, finalGrade
+                st.tenantId, st.ownerUserId, hookPayload, st.answeredAt != null, finalGrade
         );
+    }
+
+    private boolean tryScheduleUnansweredRetry(LiveCallState st, String reason, int durSec, LocalDateTime endedNow) {
+        if (st.leadId == null || st.taskId == null) return false;
+        if (st.answeredAt != null || st.talkCount.get() > 0) return false;
+        String lower = reason == null ? "" : reason.toLowerCase(Locale.ROOT);
+        if (lower.contains("黑名单") || lower.contains("坐席手动挂断") || lower.contains("空号") || lower.contains("unallocated")) {
+            return false;
+        }
+        // CTI said the number is vacant / unreachable (UNALLOCATED_NUMBER, NO_ROUTE_DESTINATION): redialing is pointless
+        if (ChituCtiClient.isUnretryableHangupCause(reason)) return false;
+        DialTask task = taskMapper.selectById(st.taskId);
+        if (task == null || task.getRetryJson() == null || task.getRetryJson().isBlank()) return false;
+        int maxRetry = 0;
+        int intervalMin = 30;
+        try {
+            Map<?, ?> m = objectMapper.readValue(task.getRetryJson(), Map.class);
+            maxRetry = Math.max(0, Math.min(5, toInt(m.get("maxRetry"), 0)));
+            intervalMin = Math.max(1, Math.min(1440, toInt(m.get("intervalMin"), 30)));
+        } catch (Exception ignored) {
+            return false;
+        }
+        if (maxRetry <= 0) return false;
+        DialLead lead = leadMapper.selectById(st.leadId);
+        if (lead == null) return false;
+        int currentRetry = lead.getRetryCount() == null ? 0 : lead.getRetryCount();
+        if (currentRetry >= maxRetry) return false;
+        LocalDateTime nextAt = endedNow.plusMinutes(intervalMin);
+        int updated = jdbcTemplate.update(
+                "UPDATE dial_lead SET status = 'pending', retry_count = ?, next_retry_at = ?, updated_at = ? "
+                        + "WHERE id = ? AND status = 'calling'",
+                currentRetry + 1, nextAt, endedNow, st.leadId
+        );
+        return updated > 0;
     }
 
     private void autoSyncCustomerToCrm(LiveCallState st, String finalGrade, LocalDateTime now) {
@@ -1183,6 +1610,9 @@ public class LiveCallService {
             }
         }
         evictOldEndedCalls();
+        // Recording addresses learned from CTI events are kept a little longer than the recording sync looks back
+        long recordingCutoffMs = System.currentTimeMillis() - CTI_RECORDING_MEMORY_TTL_MS;
+        ctiRecordingUrls.entrySet().removeIf(entry -> entry.getValue().notedAtMs() < recordingCutoffMs);
         // Clean ALL ended externalCallId aliases (primary + FS secondary) older than 120s
         LocalDateTime aliasCutoff = now.minusSeconds(120);
         for (LiveCallState st : liveCalls.values()) {
@@ -1294,9 +1724,11 @@ public class LiveCallService {
     }
 
     private int calcDurationSec(LiveCallState st) {
-        LocalDateTime start = st.answeredAt != null ? st.answeredAt : st.startedAt;
+        if (st.answeredAt == null) {
+            return 0;
+        }
         LocalDateTime end = st.endedAt != null ? st.endedAt : LocalDateTime.now();
-        return (int) Math.max(0, Duration.between(start, end).getSeconds());
+        return (int) Math.max(0, Duration.between(st.answeredAt, end).getSeconds());
     }
 
     private void evictOldEndedCalls() {

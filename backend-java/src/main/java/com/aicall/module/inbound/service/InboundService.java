@@ -7,6 +7,7 @@ import com.aicall.module.admin.entity.SipLine;
 import com.aicall.module.admin.mapper.CallBlacklistMapper;
 import com.aicall.module.admin.mapper.SipLineMapper;
 import com.aicall.module.admin.service.AuditLogService;
+import com.aicall.module.admin.service.TenantService;
 import com.aicall.module.bot.entity.BotScript;
 import com.aicall.module.bot.mapper.BotScriptMapper;
 import com.aicall.module.bot.service.BotScriptService;
@@ -42,6 +43,7 @@ public class InboundService {
     private final LiveCallService liveCallService;
     private final VoiceRuntimeClient runtimeClient;
     private final AuditLogService auditLogService;
+    private final TenantService tenantService;
     private final ObjectMapper objectMapper;
 
     public InboundService(
@@ -54,6 +56,7 @@ public class InboundService {
             LiveCallService liveCallService,
             VoiceRuntimeClient runtimeClient,
             AuditLogService auditLogService,
+            TenantService tenantService,
             ObjectMapper objectMapper
     ) {
         this.routeMapper = routeMapper;
@@ -65,6 +68,7 @@ public class InboundService {
         this.liveCallService = liveCallService;
         this.runtimeClient = runtimeClient;
         this.auditLogService = auditLogService;
+        this.tenantService = tenantService;
         this.objectMapper = objectMapper;
     }
 
@@ -315,8 +319,9 @@ public class InboundService {
             }
         }
 
-        if (liveCallService.countActiveCallsTotal(tenantId) >= 50) {
-            return Map.of("accepted", false, "reason", "当前系统并发通话数已达上限");
+        int tenantMaxConcurrency = tenantService.getMaxConcurrency(tenantId);
+        if (liveCallService.countActiveCallsTotal(tenantId) >= tenantMaxConcurrency) {
+            return Map.of("accepted", false, "reason", "当前企业租户并发通话数已达上限（" + tenantMaxConcurrency + " 路）");
         }
 
         if (!"未知来电".equals(cleanPeer) && isPhoneBlacklisted(tenantId, cleanPeer)) {

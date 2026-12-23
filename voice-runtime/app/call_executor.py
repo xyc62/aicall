@@ -160,17 +160,23 @@ class LiveCallExecutor:
     def has_call(self, call_uuid: str) -> bool:
         return call_uuid in self._calls
 
-    def bind_external_alias(self, call_uuid: str, external_call_id: str) -> bool:
+    def bind_external_alias(self, call_uuid: str, external_call_id: str, *, prefer_primary: bool = False) -> bool:
         s = self._calls.get(call_uuid)
         ext = (external_call_id or "").strip()
         if not s or s.ended or not ext:
             return False
-        s.external_call_id = ext
+        if not s.external_call_id or prefer_primary:
+            prev = (s.external_call_id or "").strip()
+            if prev and prev != ext:
+                s.external_aliases.add(prev)
+                if prev != call_uuid:
+                    self._ext_alias[prev] = call_uuid
+            s.external_call_id = ext
+            if call_uuid in self._state.active_calls:
+                self._state.active_calls[call_uuid]["externalCallId"] = ext
         s.external_aliases.add(ext)
         if ext != call_uuid:
             self._ext_alias[ext] = call_uuid
-        if call_uuid in self._state.active_calls:
-            self._state.active_calls[call_uuid]["externalCallId"] = ext
         return True
 
     def is_first_media_connect(self, call_uuid: str) -> bool:
@@ -408,6 +414,7 @@ class LiveCallExecutor:
             "eventId": uuid.uuid4().hex,
             "type": "call.ended",
             "callUuid": session.call_uuid,
+            "externalCallId": session.external_call_id,
             "endReason": reason,
             "audioPath": audio_path,
             "goodbyeDurationMs": goodbye_ms,
@@ -420,6 +427,7 @@ class LiveCallExecutor:
             "eventId": uuid.uuid4().hex,
             "type": "call.answered",
             "callUuid": session.call_uuid,
+            "externalCallId": session.external_call_id,
             "nodeName": entry_trace.get("toNodeName", "开场白"),
         })
         for m in session.opening_msgs:

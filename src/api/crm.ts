@@ -3,6 +3,7 @@ import { apiRequest, appendTenantQuery } from './http'
 export interface CallRecordSummary {
   id: number
   callUuid: string
+  externalCallId?: string
   direction: 'outbound' | 'inbound'
   phone: string
   customerName: string

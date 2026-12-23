@@ -8,3 +8,4 @@ backend-java/var/
 voice-runtime/var/
 voice-runtime/.pytest_cache/
 voice-runtime/**/__pycache__/
+Microsoft/

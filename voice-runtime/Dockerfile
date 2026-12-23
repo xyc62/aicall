@@ -4,7 +4,13 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 COPY pyproject.toml ./
-RUN pip install --no-cache-dir fastapi uvicorn[standard] httpx websockets pydantic numpy
+RUN pip install --no-cache-dir \
+    "fastapi>=0.115.0,<0.116" \
+    "uvicorn[standard]>=0.32.0,<0.35" \
+    "httpx>=0.27.0,<0.29" \
+    "websockets>=12.0,<15" \
+    "pydantic>=2.9.0,<3" \
+    "numpy>=2.0.0,<3"
 COPY app ./app
 RUN mkdir -p /app/var/recordings /app/var/voices /app/var/script_audio \
     && useradd -m -u 10001 aicall \

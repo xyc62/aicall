@@ -18,6 +18,7 @@ public class DialLead {
     private String varsJson;
     private String status;
     private Integer retryCount;
+    private LocalDateTime nextRetryAt;
     private String lastCallUuid;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
@@ -40,6 +41,8 @@ public class DialLead {
     public void setStatus(String status) { this.status = status; }
     public Integer getRetryCount() { return retryCount; }
     public void setRetryCount(Integer retryCount) { this.retryCount = retryCount; }
+    public LocalDateTime getNextRetryAt() { return nextRetryAt; }
+    public void setNextRetryAt(LocalDateTime nextRetryAt) { this.nextRetryAt = nextRetryAt; }
     public String getLastCallUuid() { return lastCallUuid; }
     public void setLastCallUuid(String lastCallUuid) { this.lastCallUuid = lastCallUuid; }
     public LocalDateTime getCreatedAt() { return createdAt; }

@@ -226,10 +226,10 @@ class ChituCtiBridgeTests {
             assertThat(matched.get("matchedOutbound")).isEqualTo(true);
             assertThat(matched.get("callUuid")).isEqualTo(outboundUuid);
 
-            // Both CRM callId and FreeSWITCH call_uuid resolve to the same call, and CRM callId is preserved for transfer
+            // Both CRM callId and FreeSWITCH call_uuid resolve to the same call, and authoritative FreeSWITCH meta.call_id becomes primary externalCallId
             assertThat(liveCallService.findActiveByExternalCallId("fs-uuid-8888")).isNotNull();
             assertThat(liveCallService.findActiveByExternalCallId("crm-dial-001")).isNotNull();
-            assertThat(st.externalCallId).isEqualTo("crm-dial-001");
+            assertThat(st.externalCallId).isEqualTo("fs-uuid-8888");
             // Anti-hijack: once mediaAttached=true, a second distinct FS UUID must NOT hijack this ringing outbound call
             assertThat(liveCallService.findRingingOutboundByExtAndPeer(1L, "7701", "13800138999")).isNull();
 

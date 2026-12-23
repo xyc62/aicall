@@ -47,7 +47,9 @@ CONTROL_PLANE_URL = os.getenv("CONTROL_PLANE_URL", "http://127.0.0.1:8080").rstr
 INTERNAL_TOKEN = os.getenv("AICALL_INTERNAL_TOKEN", "aicall-internal-dev-token-32bytes-placeholder")
 MEDIA_TOKEN = os.getenv("AICALL_MEDIA_TOKEN", INTERNAL_TOKEN)
 APP_ENV = os.getenv("AICALL_ENV", "dev").strip().lower()
-RECORDING_RETENTION_DAYS = max(1, int(os.getenv("AICALL_RECORDING_RETENTION_DAYS", "30")))
+# Local WAV recordings are only a short-lived fallback until the Java control plane swaps in the Chitu recording,
+# so they are kept for one hour by default (never less than a minute) instead of piling up on disk.
+RECORDING_RETENTION_SECONDS = max(60, int(os.getenv("AICALL_RECORDING_RETENTION_SECONDS", "3600")))
 # Base64 length of the largest script audio the runtime accepts: 8MiB (8,388,608 bytes) encodes to 11,184,812
 # characters. The Java gateway enforces the same bound, so a file the frontend's 8MB check lets through is not
 # refused on either side.
@@ -101,6 +103,21 @@ async def _bootstrap_loop(state: RuntimeState, sip_manager: SipLineManager | Non
         log.warning("Control plane bootstrap deferred (%s), retrying in %.1fs", state.bootstrap_error, delay)
         await asyncio.sleep(delay)
         delay = min(delay * 2.0, 15.0)
+
+
+async def _cleanup_expired_recordings(state: RuntimeState) -> int:
+    """Remove local WAV recordings older than RECORDING_RETENTION_SECONDS off the event loop.
+
+    Calls that are still active are never touched: their WAV is only finalized once the call ends.
+    """
+    removed = await asyncio.to_thread(
+        cleanup_old_recordings,
+        retention_seconds=RECORDING_RETENTION_SECONDS,
+        active_uuids=set(state.active_calls.keys()),
+    )
+    if removed > 0:
+        log.info("Cleaned up %d expired WAV recordings (older than %d seconds)", removed, RECORDING_RETENTION_SECONDS)
+    return removed
 
 
 def create_app(*, auto_bootstrap: bool = True) -> FastAPI:
@@ -164,17 +181,13 @@ def create_app(*, auto_bootstrap: bool = True) -> FastAPI:
                 for gone in before - set(state.active_calls.keys()):
                     with contextlib.suppress(Exception):
                         await sip_manager.hangup_call(gone)
-            # Clean expired WAV recordings once per hour off the event loop (skipping active calls)
-            if ticks % 60 == 0:
-                with contextlib.suppress(Exception):
-                    active_ids = set(state.active_calls.keys())
-                    removed = await asyncio.to_thread(
-                        cleanup_old_recordings,
-                        retention_days=RECORDING_RETENTION_DAYS,
-                        active_uuids=active_ids,
-                    )
-                    if removed > 0:
-                        log.info("Cleaned up %d expired WAV recordings (> %d days)", removed, RECORDING_RETENTION_DAYS)
+            # Local WAV recordings only live for about an hour, so sweep on tick 1 (~1m after startup)
+            # and every 10 ticks (~10 minutes) thereafter (active calls skipped)
+            if ticks % 10 == 1:
+                try:
+                    await _cleanup_expired_recordings(state)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Expired WAV recording cleanup failed: %s", exc)
 
     inbound_locks: dict[str, asyncio.Lock] = {}
 

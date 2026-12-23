@@ -40,11 +40,16 @@
             {{ row.connected }} / <strong style="color: var(--app-success)">{{ row.intentAB }}</strong>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="90">
+        <el-table-column label="状态" min-width="120">
           <template #default="{ row }">
-            <el-tag :type="row.status === 'running' ? 'success' : 'warning'" size="small">
-              {{ row.status === 'running' ? '运行中' : '已暂停' }}
-            </el-tag>
+            <div class="status-cell">
+              <el-tag :type="row.status === 'running' ? 'success' : 'warning'" size="small">
+                {{ row.status === 'running' ? '运行中' : '已暂停' }}
+              </el-tag>
+              <el-tooltip v-if="row.pauseReason" :content="row.pauseReason" placement="top">
+                <el-tag type="danger" size="small" effect="plain" class="pause-tag">异常暂停</el-tag>
+              </el-tooltip>
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="150" align="center">
@@ -74,6 +79,7 @@
             </el-tag>
           </div>
           <div class="m-meta">话术：{{ row.script }} · 线路：{{ row.line }}</div>
+          <div v-if="row.pauseReason" class="m-pause-err">{{ row.pauseReason }}</div>
           <div class="m-stats tabular">
             <span>并发 {{ row.concurrency }} 路</span>
             <span>进度 {{ row.done }}/{{ row.total }}</span>
@@ -112,19 +118,43 @@
             </el-select>
           </el-form-item>
           <el-form-item label="绑定外呼线路">
-            <el-select v-model="form.lineId" clearable placeholder="自动分配线路" style="width: 100%">
+            <el-select v-model="form.lineId" clearable placeholder="优先匹配归属坐席真实线路" style="width: 100%" @change="onLineChange">
               <el-option
                 v-for="l in lines"
                 :key="l.id"
-                :label="`${l.name} (${l.concurrencyLimit}路)`"
+                :label="formatLineLabel(l)"
                 :value="l.id"
+                :disabled="!l.enabled"
               />
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item :label="`任务并发数（路，租户上限 ${tenantMaxConcurrency} 路）`">
-          <el-input-number v-model="form.concurrency" :min="1" :max="tenantMaxConcurrency" />
-        </el-form-item>
+        <div class="form-grid-2">
+          <el-form-item :label="selectedLineIsSip ? '任务并发数（真实 SIP 固定 1 路）' : `任务并发数（租户上限 ${tenantMaxConcurrency} 路）`">
+            <el-input-number
+              v-model="form.concurrency"
+              :min="1"
+              :max="selectedLineIsSip ? 1 : tenantMaxConcurrency"
+              :disabled="selectedLineIsSip"
+              style="width: 100%"
+            />
+          </el-form-item>
+          <el-form-item label="允许外呼时段">
+            <div class="time-range-row">
+              <el-input v-model="form.scheduleStart" placeholder="08:30" />
+              <span>-</span>
+              <el-input v-model="form.scheduleEnd" placeholder="21:00" />
+            </div>
+          </el-form-item>
+        </div>
+        <div class="form-grid-2">
+          <el-form-item label="未接通重拨次数">
+            <el-input-number v-model="form.maxRetry" :min="0" :max="5" style="width: 100%" />
+          </el-form-item>
+          <el-form-item label="重拨间隔（分钟）">
+            <el-input-number v-model="form.retryIntervalMin" :min="1" :max="1440" :disabled="form.maxRetry === 0" style="width: 100%" />
+          </el-form-item>
+        </div>
         <el-form-item label="初始待呼名单（可选，每行：号码,姓名,公司）">
           <el-input
             v-model="form.initialLeadsText"
@@ -143,10 +173,10 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { dialApi, type DialTaskListResponse, type DialTaskView } from '@/api/dial'
+import { dialApi, type DialTaskLineOption, type DialTaskListResponse, type DialTaskView } from '@/api/dial'
 import { useAppStore } from '@/stores/app'
 import InfoTip from '@/components/InfoTip.vue'
 
@@ -160,7 +190,8 @@ let pollingInFlight = false
 
 const tasks = ref<DialTaskView[]>([])
 const scripts = ref<DialTaskListResponse['scripts']>([])
-const lines = ref<DialTaskListResponse['lines']>([])
+const lines = ref<DialTaskLineOption[]>([])
+const recommendedLineId = ref<number | null>(null)
 const tenantMaxConcurrency = ref(50)
 const tenantActiveCalls = ref(0)
 let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -169,9 +200,29 @@ const form = reactive({
   name: '',
   scriptId: null as number | null,
   lineId: null as number | null,
-  concurrency: 2,
+  concurrency: 1,
+  scheduleStart: '08:30',
+  scheduleEnd: '21:00',
+  maxRetry: 1,
+  retryIntervalMin: 30,
   initialLeadsText: ''
 })
+
+const selectedLine = computed(() => lines.value.find((l) => l.id === form.lineId) || null)
+const selectedLineIsSip = computed(() => selectedLine.value?.dialMode === 'sip_rtp')
+
+function formatLineLabel(l: DialTaskLineOption): string {
+  const mode = l.dialMode === 'sip_rtp' ? 'SIP实线' : l.dialMode === 'chitu_ws' ? '赤兔实线' : '模拟'
+  const owner = l.ownerName ? ` · ${l.ownerName}` : ''
+  const reg = l.dialMode === 'sip_rtp' ? (l.registered ? ' · 在线' : ' · 未注册') : ''
+  return `${l.name} (${mode}${owner}${reg})`
+}
+
+function onLineChange() {
+  if (selectedLineIsSip.value) {
+    form.concurrency = 1
+  }
+}
 
 async function loadTasks(silent = false) {
   if (silent && (pollingInFlight || document.hidden)) return
@@ -182,6 +233,7 @@ async function loadTasks(silent = false) {
     tasks.value = res.tasks || []
     scripts.value = res.scripts || []
     lines.value = res.lines || []
+    recommendedLineId.value = typeof res.recommendedLineId === 'number' ? res.recommendedLineId : null
     if (typeof res.tenantMaxConcurrency === 'number' && res.tenantMaxConcurrency > 0) {
       tenantMaxConcurrency.value = res.tenantMaxConcurrency
     }
@@ -203,8 +255,12 @@ function openScript(scriptId: number) {
 function openCreate() {
   form.name = ''
   form.scriptId = scripts.value[0]?.id ?? null
-  form.lineId = lines.value[0]?.id ?? null
-  form.concurrency = Math.min(2, tenantMaxConcurrency.value)
+  form.lineId = recommendedLineId.value ?? lines.value.find((l) => l.enabled)?.id ?? null
+  form.concurrency = selectedLineIsSip.value ? 1 : Math.min(2, tenantMaxConcurrency.value)
+  form.scheduleStart = '08:30'
+  form.scheduleEnd = '21:00'
+  form.maxRetry = 1
+  form.retryIntervalMin = 30
   form.initialLeadsText = ''
   createOpen.value = true
 }
@@ -220,7 +276,11 @@ async function submitCreate() {
       name: form.name.trim(),
       scriptId: form.scriptId,
       lineId: form.lineId,
-      concurrency: form.concurrency,
+      concurrency: selectedLineIsSip.value ? 1 : form.concurrency,
+      scheduleStart: form.scheduleStart.trim() || '08:30',
+      scheduleEnd: form.scheduleEnd.trim() || '21:00',
+      maxRetry: form.maxRetry,
+      retryIntervalMin: form.retryIntervalMin,
       initialLeadsText: form.initialLeadsText
     })
     ElMessage.success('外呼任务已创建并入库')
@@ -278,6 +338,10 @@ onUnmounted(() => {
 .table-card { padding: 14px; }
 .sub-code { font-size: 12px; color: var(--app-text-muted); }
 .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.status-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pause-tag { cursor: help; }
+.m-pause-err { font-size: 12px; color: var(--el-color-danger); line-height: 1.4; }
+.time-range-row { display: flex; align-items: center; gap: 6px; width: 100%; }
 .mobile-list { display: flex; flex-direction: column; gap: 10px; }
 .mobile-item {
   border: 1px solid var(--app-border);

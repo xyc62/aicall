@@ -266,6 +266,12 @@
                   <el-option label="1 · 第三方挂断后转回坐席" value="1" />
                 </el-select>
               </el-form-item>
+              <el-form-item label="赤兔 6.0.x 录音查询地址 (8098)">
+                <el-input v-model="drafts.cti.recordQueryBaseUrl" placeholder="留空自动从 CTI 地址推导 http://{cti.ip}:8098" />
+              </el-form-item>
+              <el-form-item label="赤兔录音播放基址 (8181)">
+                <el-input v-model="drafts.cti.recordAudioBaseUrl" placeholder="留空自动从 CTI 地址推导 http://{cti.ip}:8181" />
+              </el-form-item>
             </div>
           </el-tab-pane>
 

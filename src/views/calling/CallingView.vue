@@ -131,7 +131,17 @@
                 </el-tag>
                 <el-tag v-if="activeCall.markedValid" type="success" size="small">有效客户</el-tag>
               </div>
-              <div class="wx-head-sub">{{ activeCall.companyName }} · {{ activeCall.scriptName }} · Epoch #{{ activeCall.turnEpoch }}</div>
+              <div class="wx-head-sub">
+                <span>{{ activeCall.companyName }} · {{ activeCall.scriptName }} · Epoch #{{ activeCall.turnEpoch }}</span>
+                <span
+                  v-if="activeCall.externalCallId"
+                  class="callid-chip tabular"
+                  title="点击复制赤兔/线路外部 CallID"
+                  @click="copyCallId(activeCall.externalCallId)"
+                >
+                  CallID: {{ activeCall.externalCallId }}
+                </span>
+              </div>
             </div>
           </div>
 
@@ -382,7 +392,7 @@ const filteredCalls = computed(() => {
   return calls.value.filter(c => {
     if (roundFilter.value > 0 && c.talkCount < roundFilter.value) return false
     if (kw) {
-      const hay = `${c.username || ''} ${c.phone || ''} ${c.companyName || ''} ${c.taskName || ''}`.toLowerCase()
+      const hay = `${c.username || ''} ${c.phone || ''} ${c.companyName || ''} ${c.taskName || ''} ${c.externalCallId || ''}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
@@ -415,6 +425,28 @@ watch(
   },
   { immediate: true }
 )
+
+async function copyCallId(id?: string) {
+  if (!id) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(id)
+    } else {
+      const ta = document.createElement('textarea')
+      ta.value = id
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      if (!ok) throw new Error('copy failed')
+    }
+    ElMessage.success(`已复制 CallID：${id}`)
+  } catch {
+    ElMessage.warning('复制失败，请手动选中复制')
+  }
+}
 
 function upsertCall(updated: LiveCallView) {
   const idx = calls.value.findIndex(c => c.uuid === updated.uuid)
@@ -933,6 +965,26 @@ onUnmounted(() => {
   font-size: 12px;
   color: var(--app-text-muted);
   margin-top: 2px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.callid-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--app-surface-subtle);
+  border: 1px solid var(--app-border);
+  color: var(--app-text-secondary);
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.callid-chip:hover {
+  border-color: var(--app-primary);
+  color: var(--app-primary);
 }
 .status-strip {
   padding: 8px 16px;

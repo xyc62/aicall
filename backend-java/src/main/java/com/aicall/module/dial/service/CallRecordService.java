@@ -1,5 +1,6 @@
 package com.aicall.module.dial.service;
 
+import com.aicall.bridge.ChituCtiClient;
 import com.aicall.bridge.VoiceRuntimeClient;
 import com.aicall.common.BizException;
 import com.aicall.module.admin.entity.SipLine;
@@ -18,9 +19,18 @@ import com.aicall.security.AuthUser;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -28,8 +38,22 @@ import java.util.*;
 
 @Service
 public class CallRecordService {
+    private static final Logger log = LoggerFactory.getLogger(CallRecordService.class);
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter MD_FMT = DateTimeFormatter.ofPattern("MM-dd");
+    private static final int REMOTE_RECORDING_TIMEOUT_SEC = 8;
+    private static final long MAX_REMOTE_RECORDING_BYTES = 50L * 1024 * 1024;
+    /**
+     * Fetches remote Chitu recordings for playback. Redirects are never followed: only the address that was
+     * allow-listed by host may be contacted, not wherever it points.
+     */
+    private static final HttpClient REMOTE_RECORDING_HTTP = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(4))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
+
+    /** Recording bytes with the MIME type to serve them as and the file extension that MIME type implies. */
+    public record AudioPayload(byte[] bytes, String contentType, String extension) {}
 
     private final CallRecordMapper recordMapper;
     private final CallTurnMapper turnMapper;
@@ -39,6 +63,7 @@ public class CallRecordService {
     private final CrmWorkReminderMapper reminderMapper;
     private final LiveCallService liveCallService;
     private final VoiceRuntimeClient runtimeClient;
+    private final ChituCtiClient chituCtiClient;
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
 
@@ -51,6 +76,7 @@ public class CallRecordService {
             CrmWorkReminderMapper reminderMapper,
             LiveCallService liveCallService,
             VoiceRuntimeClient runtimeClient,
+            ChituCtiClient chituCtiClient,
             JdbcTemplate jdbcTemplate,
             ObjectMapper objectMapper
     ) {
@@ -62,6 +88,7 @@ public class CallRecordService {
         this.reminderMapper = reminderMapper;
         this.liveCallService = liveCallService;
         this.runtimeClient = runtimeClient;
+        this.chituCtiClient = chituCtiClient;
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
     }
@@ -121,7 +148,8 @@ public class CallRecordService {
         }
         if (q != null && !q.isBlank()) {
             String like = "%" + q.trim() + "%";
-            whereSql.append(" AND (phone LIKE ? OR customer_name LIKE ? OR call_uuid LIKE ? OR remark LIKE ?)");
+            whereSql.append(" AND (phone LIKE ? OR customer_name LIKE ? OR call_uuid LIKE ? OR external_call_id LIKE ? OR remark LIKE ?)");
+            params.add(like);
             params.add(like);
             params.add(like);
             params.add(like);
@@ -201,8 +229,130 @@ public class CallRecordService {
     }
 
     public byte[] getRecordingAudio(AuthUser user, String callUuid) {
-        requireRecordAccess(user, callUuid);
-        return runtimeClient.fetchRecordingWav(callUuid);
+        return getRecordingAudioPayload(user, callUuid).bytes();
+    }
+
+    /**
+     * Recording of a call, ready to be served to the user.
+     *
+     * Once the Chitu recording has been synced the record points at the remote file, which is fetched here on the
+     * user's behalf (the browser never talks to the CTI host itself). Before that the voice runtime's own WAV is
+     * served, which the runtime only keeps for about an hour.
+     */
+    public AudioPayload getRecordingAudioPayload(AuthUser user, String callUuid) {
+        CallRecord r = requireRecordAccess(user, callUuid);
+        String audioPath = r.getAudioPath() == null ? "" : r.getAudioPath().trim();
+        String lowerAudioPath = audioPath.toLowerCase(Locale.ROOT);
+        if (lowerAudioPath.startsWith("http://") || lowerAudioPath.startsWith("https://")) {
+            return fetchRemoteRecording(audioPath);
+        }
+        try {
+            return new AudioPayload(runtimeClient.fetchRecordingWav(callUuid), "audio/wav", "wav");
+        } catch (BizException e) {
+            if (e.getHttpStatus() == 404) {
+                throw new BizException(404, "本地临时录音已过期，等待或未获取到赤兔录音");
+            }
+            throw e;
+        }
+    }
+
+    private AudioPayload fetchRemoteRecording(String audioUrl) {
+        // audio_path is proxied verbatim, so only an address on the configured recording host may be fetched
+        if (!chituCtiClient.isAllowedRemoteRecordingUrl(audioUrl)) {
+            log.warn("Refused to proxy a recording from outside the configured Chitu recording base");
+            throw new BizException(502, "赤兔录音地址未通过安全校验，已拒绝播放");
+        }
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(audioUrl))
+                .timeout(Duration.ofSeconds(REMOTE_RECORDING_TIMEOUT_SEC))
+                .GET()
+                .build();
+        HttpResponse<InputStream> response;
+        try {
+            response = REMOTE_RECORDING_HTTP.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new BizException(502, "拉取赤兔录音被中断");
+        } catch (Exception e) {
+            log.warn("Chitu recording fetch failed: {}", e.getClass().getSimpleName());
+            throw new BizException(502, "赤兔录音服务暂不可达，无法播放录音");
+        }
+        if (response.statusCode() != 200) {
+            closeQuietly(response.body());
+            throw new BizException(502, "赤兔录音服务返回 HTTP " + response.statusCode());
+        }
+        long declaredLength = response.headers().firstValueAsLong("Content-Length").orElse(-1L);
+        if (declaredLength > MAX_REMOTE_RECORDING_BYTES) {
+            closeQuietly(response.body());
+            throw new BizException(502, "赤兔录音文件超过 50MB，无法播放");
+        }
+        // Reads at most one byte past the cap, so an oversized file is cut off instead of being buffered whole
+        InputStream body = response.body();
+        byte[] bytes;
+        try {
+            bytes = body.readNBytes((int) MAX_REMOTE_RECORDING_BYTES + 1);
+        } catch (IOException ioe) {
+            log.warn("Chitu recording read failed: {}", ioe.getClass().getSimpleName());
+            throw new BizException(502, "读取赤兔录音失败，请稍后重试");
+        } finally {
+            closeQuietly(body);
+        }
+        if (bytes.length > MAX_REMOTE_RECORDING_BYTES) {
+            throw new BizException(502, "赤兔录音文件超过 50MB，无法播放");
+        }
+        if (bytes.length == 0) {
+            throw new BizException(404, "赤兔录音文件为空或尚未生成");
+        }
+        String contentType = resolveAudioContentType(response.headers().firstValue("Content-Type").orElse(""), audioUrl);
+        return new AudioPayload(bytes, contentType, audioExtension(contentType));
+    }
+
+    /**
+     * MIME type of a remote recording: what the server declared, as long as that is an audio type. Anything else,
+     * such as a generic download type or an HTML error page, is not passed on to the browser as-is; the extension
+     * of the address decides instead, and MP3 is assumed when neither says.
+     */
+    static String resolveAudioContentType(String declaredContentType, String audioUrl) {
+        String declared = declaredAudioType(declaredContentType);
+        if (!declared.isEmpty()) return declared;
+        String path = audioUrl == null ? "" : audioUrl.toLowerCase(Locale.ROOT);
+        int query = path.indexOf('?');
+        if (query >= 0) path = path.substring(0, query);
+        if (path.endsWith(".wav")) return "audio/wav";
+        if (path.endsWith(".ogg")) return "audio/ogg";
+        return "audio/mpeg";
+    }
+
+    /** The declared type reduced to a plain audio MIME type (aliases folded, parameters dropped), or "" if it is not audio. */
+    private static String declaredAudioType(String contentType) {
+        String mime = contentType == null ? "" : contentType.split(";")[0].trim().toLowerCase(Locale.ROOT);
+        if (mime.equals("audio/mp3") || mime.equals("audio/mpeg3") || mime.equals("audio/x-mpeg")) return "audio/mpeg";
+        if (mime.equals("audio/x-wav") || mime.equals("audio/wave") || mime.equals("audio/vnd.wave")) return "audio/wav";
+        if (mime.equals("application/ogg")) return "audio/ogg";
+        return switch (mime) {
+            case "audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4", "audio/webm", "audio/aac", "audio/flac" -> mime;
+            default -> "";
+        };
+    }
+
+    static String audioExtension(String contentType) {
+        return switch (contentType) {
+            case "audio/wav" -> "wav";
+            case "audio/ogg" -> "ogg";
+            case "audio/mp4" -> "m4a";
+            case "audio/webm" -> "webm";
+            case "audio/aac" -> "aac";
+            case "audio/flac" -> "flac";
+            default -> "mp3";
+        };
+    }
+
+    private static void closeQuietly(InputStream stream) {
+        try {
+            stream.close();
+        } catch (IOException ignored) {
+            // Nothing left to do: the response is being discarded anyway
+        }
     }
 
     public String exportRecordsCsv(AuthUser user, String q, String grade, String direction, Boolean markedValid) {
@@ -214,9 +364,10 @@ public class CallRecordService {
 
         StringBuilder sb = new StringBuilder();
         sb.append('\uFEFF'); // UTF-8 BOM for Excel Chinese display
-        sb.append("通话UUID,方向,号码,客户姓名,所属任务,关联话术,状态,结束原因,时长(秒),轮次,意向等级,有效客户,备注,发起时间\n");
+        sb.append("通话UUID,外部CallID,方向,号码,客户姓名,所属任务,关联话术,状态,结束原因,时长(秒),轮次,意向等级,有效客户,备注,发起时间\n");
         for (CallRecord r : rows) {
             sb.append(csvCell(r.getCallUuid())).append(',')
+                    .append(csvCell(r.getExternalCallId())).append(',')
                     .append(csvCell("inbound".equals(r.getDirection()) ? "呼入" : "呼出")).append(',')
                     .append(csvCell(r.getPhone())).append(',')
                     .append(csvCell(r.getCustomerName())).append(',')
@@ -270,7 +421,7 @@ public class CallRecordService {
 
         for (CallRecord r : recentCalls) {
             LocalDate d = r.getCreatedAt() != null ? r.getCreatedAt().toLocalDate() : today;
-            boolean conn = r.getAnsweredAt() != null || (r.getDurationSec() != null && r.getDurationSec() > 0);
+            boolean conn = isConnected(r);
             boolean ab = r.getGrade() != null && (r.getGrade().startsWith("A") || r.getGrade().startsWith("B"));
             int dur = r.getDurationSec() == null ? 0 : r.getDurationSec();
 
@@ -406,6 +557,7 @@ public class CallRecordService {
             qw.and(w -> w.like(CallRecord::getPhone, t)
                     .or().like(CallRecord::getCustomerName, t)
                     .or().like(CallRecord::getCallUuid, t)
+                    .or().like(CallRecord::getExternalCallId, t)
                     .or().like(CallRecord::getRemark, t));
         }
         return qw;
@@ -427,6 +579,7 @@ public class CallRecordService {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", r.getId());
         m.put("callUuid", r.getCallUuid());
+        m.put("externalCallId", r.getExternalCallId() == null ? "" : r.getExternalCallId());
         m.put("direction", r.getDirection());
         m.put("phone", r.getPhone());
         m.put("customerName", r.getCustomerName());
@@ -454,10 +607,15 @@ public class CallRecordService {
         return m;
     }
 
+    private boolean isConnected(CallRecord r) {
+        if (r.getAnsweredAt() != null) return true;
+        return r.getRounds() != null && r.getRounds() > 0;
+    }
+
     private String displayCallStatus(CallRecord r) {
         if ("talking".equals(r.getStatus())) return "通话中";
         if ("ringing".equals(r.getStatus())) return "振铃中";
-        if (r.getAnsweredAt() != null || (r.getDurationSec() != null && r.getDurationSec() > 0)) return "已接通";
+        if (isConnected(r)) return "已接通";
         return "未接通";
     }
 

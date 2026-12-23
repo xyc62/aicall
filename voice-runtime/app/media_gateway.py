@@ -183,13 +183,21 @@ def cleanup_old_recordings(
     max_files: int = 2000,
     recordings_dir: Path = RECORDINGS_DIR,
     active_uuids: set[str] | None = None,
+    retention_seconds: float | None = None,
 ) -> int:
-    """Remove expired WAV recordings older than retention_days or exceeding max_files cap (skipping active calls)."""
+    """Remove expired WAV recordings or those exceeding max_files cap (skipping active calls).
+
+    Age is measured against ``retention_seconds`` when given (clamped to >= 1s), otherwise against
+    ``retention_days`` so that the original day-based behaviour is kept untouched.
+    """
     if not recordings_dir.is_dir():
         return 0
     protected = active_uuids or set()
     now = time.time()
-    cutoff = now - max(1, retention_days) * 86400.0
+    if retention_seconds is not None:
+        cutoff = now - max(1.0, float(retention_seconds))
+    else:
+        cutoff = now - max(1, retention_days) * 86400.0
     removed = 0
     files: list[tuple[float, Path]] = []
     for p in recordings_dir.glob("*.wav"):
@@ -795,6 +803,7 @@ async def handle_ws_media_connection(
     vad_silence_ms = float(asr_cfg.get("vadSilenceMs") or 650)
     echo_suppression_enabled = bool(asr_cfg.get("echoSuppressionEnabled", True))
     escape_loud_factor = float(asr_cfg.get("escapeLoudFactor") or ESCAPE_LOUD_FACTOR)
+    vad_preroll: deque[bytes] = deque(maxlen=12)  # 240ms pre-roll ring buffer
 
     # Half-duplex echo suppression + strong-level barge-in escape state
     esc_replay: deque[bytes] = deque()
@@ -1008,6 +1017,10 @@ async def handle_ws_media_connection(
             await ws.close(code=4404, reason="Call session not found or rejected")
             return
 
+        # Persist Chitu WS meta.call_id as authoritative external_call_id so Java control plane & 6.20 recording sync match it
+        if raw_call_id and raw_call_id != call_uuid:
+            call_executor.bind_external_alias(call_uuid, raw_call_id, prefer_primary=True)
+
         # Cancel any pending unexpected-disconnect grace timer for this call (Chitu aftee.py resume reconnect!)
         pending_disc = pending_disconnects.pop(call_uuid, None)
         resumed_from_grace = False
@@ -1202,6 +1215,10 @@ async def handle_ws_media_connection(
                         speech_active = True
                         onset_ai_speaking, onset_playback_pct = _current_playback_status()
                         onset_started_at = time.monotonic()
+                        if vad_preroll:
+                            for pre in vad_preroll:
+                                asr_buf.extend(pre[: max(0, max_asr_bytes - len(asr_buf))])
+                            vad_preroll.clear()
                     silence_ms = 0.0
                     asr_buf.extend(customer_pcm[: max(0, max_asr_bytes - len(asr_buf))])
                     if len(asr_buf) >= max_asr_bytes:
@@ -1219,6 +1236,8 @@ async def handle_ws_media_connection(
                         speech_active = False
                         silence_ms = 0.0
                         onset_started_at = 0.0
+                else:
+                    vad_preroll.append(customer_pcm)
         finally:
             if not opening_task.done():
                 opening_task.cancel()

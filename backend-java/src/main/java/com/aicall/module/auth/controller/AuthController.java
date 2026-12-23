@@ -14,6 +14,8 @@ import com.aicall.security.AuthContext;
 import com.aicall.security.AuthUser;
 import com.aicall.security.SessionTokenService;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -27,10 +29,20 @@ import org.springframework.web.bind.annotation.*;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @RestController
 @RequestMapping("/api/v1")
 public class AuthController {
+    private static final int MAX_FAILS_PER_ACCOUNT = 5;
+    private static final int MAX_FAILS_PER_IP = 20;
+
+    private final Cache<String, AtomicInteger> loginFailCache = Caffeine.newBuilder()
+            .expireAfterWrite(15, TimeUnit.MINUTES)
+            .maximumSize(10_000)
+            .build();
+
     private final UserQueryService userQueryService;
     private final TenantService tenantService;
     private final SysUserMapper userMapper;
@@ -68,11 +80,16 @@ public class AuthController {
     }
 
     @PostMapping("/auth/login")
-    public R<Map<String, Object>> login(@Valid @RequestBody LoginReq req, HttpServletResponse res) {
+    public R<Map<String, Object>> login(@Valid @RequestBody LoginReq req, HttpServletRequest httpReq, HttpServletResponse res) {
         String uname = req.username().trim();
+        String accountKey = "acct:" + uname.toLowerCase(Locale.ROOT);
+        String ipKey = "ip:" + resolveClientIp(httpReq);
+        checkLoginRateLimit(accountKey, ipKey);
+
         SysUser user = userQueryService.findByUsername(uname);
         if (user == null || user.getEnabled() == null || user.getEnabled() == 0
                 || !passwordEncoder.matches(req.password(), user.getPasswordHash())) {
+            recordLoginFailure(accountKey, ipKey);
             throw new BizException(401, "账号或密码错误，或账号已停用");
         }
         if (!"SUPER_ADMIN".equalsIgnoreCase(user.getRole())) {
@@ -81,6 +98,7 @@ public class AuthController {
                 throw new BizException(403, "所属企业已停用或服务已到期，请联系平台管理员");
             }
         }
+        loginFailCache.invalidate(accountKey);
         int ver = user.getTokenVersion() == null ? 1 : user.getTokenVersion();
         String token = tokenService.sign(user.getId(), user.getUsername(), user.getRole(), ver);
         ResponseCookie cookie = ResponseCookie.from(SessionTokenService.COOKIE_NAME, token)
@@ -174,5 +192,36 @@ public class AuthController {
         map.put("modules", modules);
         map.put("lines", lineList);
         return map;
+    }
+
+    private void checkLoginRateLimit(String accountKey, String ipKey) {
+        AtomicInteger acctFails = loginFailCache.getIfPresent(accountKey);
+        if (acctFails != null && acctFails.get() >= MAX_FAILS_PER_ACCOUNT) {
+            throw new BizException(429, "该账号连续登录失败次数过多，请 15 分钟后再试");
+        }
+        AtomicInteger ipFails = loginFailCache.getIfPresent(ipKey);
+        if (ipFails != null && ipFails.get() >= MAX_FAILS_PER_IP) {
+            throw new BizException(429, "当前 IP 登录失败次数过多，请 15 分钟后再试");
+        }
+    }
+
+    private void recordLoginFailure(String accountKey, String ipKey) {
+        loginFailCache.get(accountKey, k -> new AtomicInteger(0)).incrementAndGet();
+        loginFailCache.get(ipKey, k -> new AtomicInteger(0)).incrementAndGet();
+    }
+
+    private String resolveClientIp(HttpServletRequest req) {
+        if (req == null) return "unknown";
+        String realIp = req.getHeader("X-Real-IP");
+        if (realIp != null && !realIp.isBlank()) {
+            return realIp.trim();
+        }
+        String xff = req.getHeader("X-Forwarded-For");
+        if (xff != null && !xff.isBlank()) {
+            int comma = xff.indexOf(',');
+            return (comma > 0 ? xff.substring(0, comma) : xff).trim();
+        }
+        String remote = req.getRemoteAddr();
+        return remote == null || remote.isBlank() ? "unknown" : remote.trim();
     }
 }

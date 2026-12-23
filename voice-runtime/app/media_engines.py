@@ -104,8 +104,9 @@ def trim_silence_pcm16(pcm_bytes: bytes, sample_rate: int = PCM_RATE, min_peak_r
     gate = max(40, peak // 20)
     first = next((i for i, v in enumerate(levels) if v > gate), 0)
     last = next((i for i in range(len(levels) - 1, -1, -1) if levels[i] > gate), len(levels) - 1)
-    start = max(0, first * frame_bytes - frame_bytes)
-    end = min(len(pcm_bytes), (last + 2) * frame_bytes)
+    # Preserve 120ms (6 frames) leading/trailing padding so initial/final consonants are never clipped
+    start = max(0, (first - 6) * frame_bytes)
+    end = min(len(pcm_bytes), (last + 7) * frame_bytes)
     return pcm_bytes[start:end]
 
 
@@ -377,9 +378,10 @@ async def transcribe_pcm16(
         if not base_url or not _is_safe_http_url(base_url):
             return ""
         wav_bytes = pcm16_to_wav_bytes(trimmed, PCM_RATE, channels=1)
+        lang = str((asr_cfg or {}).get("language") or "zh").strip() or "zh"
         try:
             files = {"file": ("utterance.wav", wav_bytes, "audio/wav")}
-            data = {"language": "zh"} if provider == "sensevoice" else None
+            data = {"language": lang}
             if http_client is not None:
                 resp = await http_client.post(f"{base_url}/transcribe", files=files, data=data, timeout=4.0)
             else:
@@ -387,7 +389,11 @@ async def transcribe_pcm16(
                     resp = await temp.post(f"{base_url}/transcribe", files=files, data=data)
             if resp.status_code == 200:
                 payload = resp.json() or {}
-                return str(payload.get("text") or payload.get("transcript") or "").strip()
+                text = str(payload.get("text") or payload.get("transcript") or "").strip()
+                # Drop punctuation-only hallucinations (e.g. "。" or "...")
+                if not re.sub(r"[\s。，、！？,.!?;:：；·…\-_~`'\"]+", "", text):
+                    return ""
+                return text
         except Exception as exc:  # noqa: BLE001
             log.warning("ASR provider %s failed: %s", provider, exc.__class__.__name__)
             return ""

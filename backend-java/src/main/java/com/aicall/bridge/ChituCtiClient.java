@@ -21,6 +21,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.regex.Pattern;
 
@@ -39,6 +43,26 @@ public class ChituCtiClient {
     public static final String DEFAULT_DIAL_PATH = "/open/cti/dial";
     public static final String DEFAULT_TRANSFER_PATH = "/open/cti/transfer";
     public static final String DEFAULT_MARK_PATH = "/open/cti/mark";
+    public static final String RECORD_QUERY_PATH = "/6.0.x/query/queryCallRecordDetail";
+    /** 6.18 通话记录列表: locates a call by extension + callee number + time window when its callId is unknown. */
+    public static final String RECORDS_QUERY_PATH = "/6.0.x/query/queryCallRecords";
+    /** Default port of the Chitu 6.0.x query service on the CTI host. */
+    static final int RECORD_QUERY_PORT = 8098;
+    /** Default port that serves the Chitu recording files on the CTI host. */
+    static final int RECORD_AUDIO_PORT = 8181;
+    private static final int RECORD_QUERY_TIMEOUT_SEC = 8;
+    /** call_record.audio_path is VARCHAR(255): a longer playback address could never be stored. */
+    private static final int MAX_AUDIO_URL_LEN = 255;
+    /** call_record.external_call_id is VARCHAR(64). */
+    private static final int MAX_CALL_ID_LEN = 64;
+    /** Time format of the startTime / endTime request fields and of the startStamp / answerStamp response fields. */
+    private static final DateTimeFormatter CDR_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    /** 6.18 is asked for the calls that began from two minutes before to five minutes after the call's own start. */
+    private static final int RECORDS_LOOKUP_BEFORE_MIN = 2;
+    private static final int RECORDS_LOOKUP_AFTER_MIN = 5;
+    private static final String RECORDS_PAGE_SIZE = "10";
+    /** Cleans a callee number the same way leads are cleaned before dialing, so dnis is what CTI was given. */
+    private static final Pattern NON_PHONE_CHARS_RE = Pattern.compile("[^0-9+]");
     private static final Pattern SAFE_CALL_ID_RE = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final Pattern SAFE_PATH_RE = Pattern.compile("^/[A-Za-z0-9_./-]{1,128}$");
     private static final Set<String> BLOCKED_HOSTS = Set.of("0.0.0.0", "metadata.google.internal", "metadata.goog", "metadata");
@@ -65,6 +89,29 @@ public class ChituCtiClient {
     public record DialResult(boolean accepted, String externalCallId, int code, String message) {}
 
     public record ActionResult(boolean accepted, int code, String message, String dataId) {}
+
+    /**
+     * Outcome of a Chitu 6.0.x recording lookup. When {@code ok} is true {@code audioUrl} is the address the
+     * recording is served from and {@code filename} the relative path Chitu reported; otherwise {@code message}
+     * says why ({@code code} is the Chitu business code, or 0 when the query itself did not complete).
+     */
+    public record RecordDetailResult(boolean ok, int code, String message, String filename, String audioUrl) {}
+
+    /**
+     * Outcome of a Chitu 6.18 {@code queryCallRecords} lookup. When {@code ok} is true the call record was found:
+     * {@code ctiCallId} is Chitu's real callId ("" when the row does not carry one) and {@code hangupCause} /
+     * {@code billsec} are what Chitu reported (0 when absent). {@code audioUrl} is the address the recording is
+     * served from, "" when the call has no recording or the file cannot be used. When {@code ok} is false
+     * {@code message} says why ({@code code} is the Chitu business code, or 0 when the query itself did not complete).
+     */
+    public record CallRecordMatchResult(
+            boolean ok, String ctiCallId, String filename, String audioUrl, String hangupCause, int billsec, String message
+    ) {}
+
+    /** Recording address built from a Chitu filename: {@code audioUrl} is "" when {@code error} says why not. */
+    private record BuiltRecordingUrl(String filename, String audioUrl, String error) {
+        boolean ok() { return !audioUrl.isEmpty(); }
+    }
 
     /**
      * Encrypt plaintext JSON to Base64(IV + AES-256-CBC(SHA-256(secret))).
@@ -349,6 +396,529 @@ public class ChituCtiClient {
         return new ActionResult(nr.accepted(), nr.code(), nr.message(), nr.callId());
     }
 
+    // ==================== 6.0.x recording lookup (remote recording replaces the short-lived local WAV) ====================
+
+    /**
+     * Base URL of the Chitu 6.0.x record query service, or "" when it cannot be resolved.
+     * An explicitly configured {@code recordQueryBaseUrl} wins; otherwise the host of {@code nativeWsUrl}
+     * (then of {@code baseUrl}) is reused on the default query port. An explicit value that is not a plain
+     * http(s) base URL disables the lookup rather than being silently swapped for a derived one.
+     */
+    public String resolveRecordQueryBaseUrl(Map<String, Object> cfg) {
+        Map<String, Object> safe = cfg == null ? Map.of() : cfg;
+        String rawExplicit = str(safe.get("recordQueryBaseUrl"), "");
+        if (!rawExplicit.isEmpty()) {
+            return configuredHttpBase(rawExplicit);
+        }
+        String host = hostOrNull(str(safe.get("nativeWsUrl"), ""));
+        if (host == null) host = hostOrNull(str(safe.get("baseUrl"), ""));
+        return host == null ? "" : "http://" + host + ":" + RECORD_QUERY_PORT;
+    }
+
+    /**
+     * Base URL the Chitu recording files are served from, or "" when it cannot be resolved.
+     * An explicitly configured {@code recordAudioBaseUrl} wins; otherwise the host of {@code recordQueryBaseUrl}
+     * (then of {@code nativeWsUrl}, then of {@code baseUrl}) is reused on the default playback port.
+     */
+    public String resolveRecordAudioBaseUrl(Map<String, Object> cfg) {
+        Map<String, Object> safe = cfg == null ? Map.of() : cfg;
+        String rawExplicit = str(safe.get("recordAudioBaseUrl"), "");
+        if (!rawExplicit.isEmpty()) {
+            return configuredHttpBase(rawExplicit);
+        }
+        String host = hostOrNull(str(safe.get("recordQueryBaseUrl"), ""));
+        if (host == null) host = hostOrNull(str(safe.get("nativeWsUrl"), ""));
+        if (host == null) host = hostOrNull(str(safe.get("baseUrl"), ""));
+        return host == null ? "" : "http://" + host + ":" + RECORD_AUDIO_PORT;
+    }
+
+    /**
+     * Look up the recording of a finished call through {@code POST {base}/6.0.x/query/queryCallRecordDetail}
+     * and return the address the file is served from ({@code {recordAudioBaseUrl}/{filename}}).
+     * Transport and business failures are reported through {@link RecordDetailResult}, not thrown.
+     */
+    public RecordDetailResult queryCallRecordDetail(String callId) {
+        String safeCallId = callId == null ? "" : callId.trim();
+        if (safeCallId.isEmpty()) {
+            return new RecordDetailResult(false, 0, "缺少赤兔 callId", "", "");
+        }
+        Map<String, Object> cfg = configService.getDecryptedSection("cti");
+        String queryBaseUrl = resolveRecordQueryBaseUrl(cfg);
+        if (queryBaseUrl.isEmpty()) {
+            return new RecordDetailResult(false, 0, "赤兔录音查询地址未配置或格式非法", "", "");
+        }
+        String urlErr = validateSafeHttpUrl(queryBaseUrl);
+        if (urlErr != null) {
+            return new RecordDetailResult(false, 0, "赤兔录音查询地址未通过安全校验：" + urlErr, "", "");
+        }
+        String audioBaseUrl = resolveRecordAudioBaseUrl(cfg);
+        if (audioBaseUrl.isEmpty()) {
+            return new RecordDetailResult(false, 0, "赤兔录音播放基址未配置或格式非法", "", "");
+        }
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("callId", safeCallId);
+        payload.put("actionID", UUID.randomUUID().toString());
+        HttpResponse<String> resp;
+        try {
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(queryBaseUrl + RECORD_QUERY_PATH))
+                    .timeout(Duration.ofSeconds(RECORD_QUERY_TIMEOUT_SEC))
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .POST(HttpRequest.BodyPublishers.ofString(toJson(payload), StandardCharsets.UTF_8))
+                    .build();
+            resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return new RecordDetailResult(false, 0, "赤兔录音查询被中断", "", "");
+        } catch (Exception ex) {
+            log.warn("Chitu record query transport failed: {}", ex.getClass().getSimpleName());
+            return new RecordDetailResult(false, 0, "赤兔录音查询请求发送失败（" + ex.getClass().getSimpleName() + "）", "", "");
+        }
+        return parseRecordDetailResponse(resp, audioBaseUrl);
+    }
+
+    /**
+     * Whether {@code url} may be fetched as a Chitu recording: plain http(s) without credentials, on the host the
+     * configured recording base resolves to, and not a metadata/link-local style address. Playback proxies whatever
+     * is stored in {@code call_record.audio_path}, so this is what keeps that column from becoming an SSRF sink.
+     */
+    public boolean isAllowedRemoteRecordingUrl(String url) {
+        if (url == null || url.isBlank()) return false;
+        String raw = url.trim();
+        if (validateSafeHttpUrl(raw) != null) return false;
+        String audioBase = resolveRecordAudioBaseUrl(configService.getDecryptedSection("cti"));
+        if (audioBase.isEmpty()) return false;
+        try {
+            URI target = URI.create(raw);
+            URI base = URI.create(audioBase);
+            String targetScheme = target.getScheme() == null ? "" : target.getScheme().toLowerCase(Locale.ROOT);
+            String baseScheme = base.getScheme() == null ? "" : base.getScheme().toLowerCase(Locale.ROOT);
+            if (!targetScheme.equals(baseScheme)) return false;
+            if (target.getRawUserInfo() != null) return false;
+            if (target.getRawQuery() != null || target.getRawFragment() != null) return false;
+            String targetHost = target.getHost() == null ? "" : target.getHost().toLowerCase(Locale.ROOT);
+            String baseHost = base.getHost() == null ? "" : base.getHost().toLowerCase(Locale.ROOT);
+            if (targetHost.isEmpty() || !targetHost.equals(baseHost)) return false;
+            int targetPort = target.getPort() > 0 ? target.getPort() : ("https".equals(targetScheme) ? 443 : 80);
+            int basePort = base.getPort() > 0 ? base.getPort() : ("https".equals(baseScheme) ? 443 : 80);
+            if (targetPort != basePort) return false;
+            String basePath = base.getRawPath() == null ? "" : base.getRawPath();
+            String targetPath = target.getRawPath() == null ? "" : target.getRawPath();
+            if (!basePath.isEmpty() && !basePath.equals("/")) {
+                String normalizedBase = basePath.endsWith("/") ? basePath : basePath + "/";
+                if (!targetPath.startsWith(normalizedBase)) return false;
+            }
+            String lowerPath = targetPath.toLowerCase(Locale.ROOT);
+            return !lowerPath.contains("..") && !lowerPath.contains("%2e");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    RecordDetailResult parseRecordDetailResponse(HttpResponse<String> resp, String audioBaseUrl) {
+        int httpStatus = resp.statusCode();
+        Map<String, Object> body = parseMap(resp.body());
+        if (body.isEmpty() || !body.containsKey("code")) {
+            return new RecordDetailResult(false, httpStatus,
+                    "赤兔录音查询接口返回非 JSON 或缺少 code 字段 (HTTP " + httpStatus + ")", "", "");
+        }
+        int code = toInt(body.get("code"), -1);
+        String msg = str(body.get("msg"), str(body.get("message"), "HTTP " + httpStatus));
+        if (httpStatus != 200 || code != 200) {
+            return new RecordDetailResult(false, code, msg, "", "");
+        }
+        BuiltRecordingUrl built = buildRecordingUrl(firstRecordFilename(body.get("data")), audioBaseUrl);
+        if (built.filename().isEmpty()) {
+            return new RecordDetailResult(false, code, "赤兔未返回该通话的录音文件", "", "");
+        }
+        if (!built.ok()) {
+            return new RecordDetailResult(false, code, built.error(), built.filename(), "");
+        }
+        return new RecordDetailResult(true, code, msg, built.filename(), built.audioUrl());
+    }
+
+    /**
+     * Address a Chitu recording is served from ({@code {audioBaseUrl}/{filename}}), or an empty {@code audioUrl}
+     * with {@code error} saying why: the file is not a usable relative path, the address would not fit
+     * {@code call_record.audio_path}, or it is not a plain http(s) address.
+     */
+    private static BuiltRecordingUrl buildRecordingUrl(String rawFilename, String audioBaseUrl) {
+        String filename = sanitizeRecordFilename(rawFilename);
+        if (filename.isEmpty()) return new BuiltRecordingUrl("", "", "");
+        String audioUrl = audioBaseUrl + "/" + encodePathSegments(filename);
+        if (audioUrl.length() > MAX_AUDIO_URL_LEN) {
+            return new BuiltRecordingUrl(filename, "", "赤兔录音地址超过 255 字符，无法保存");
+        }
+        String urlErr = validateSafeHttpUrl(audioUrl);
+        if (urlErr != null) {
+            return new BuiltRecordingUrl(filename, "", "赤兔录音地址未通过安全校验：" + urlErr);
+        }
+        return new BuiltRecordingUrl(filename, audioUrl, "");
+    }
+
+    // ==================== 6.0.x real callId / recording learned from CTI events or the 6.18 call record list ====================
+
+    /**
+     * Chinese wording of a Chitu 6.0.x {@code hangupCause} for {@code call_record.outcome}. A value that is not one
+     * of the documented causes is returned as it is, so that nothing known is ever dropped; "" stays "".
+     */
+    public static String mapHangupCauseToZh(String cause) {
+        if (cause == null) return "";
+        String c = cause.trim();
+        if (c.isEmpty()) return "";
+        return switch (c.toUpperCase(Locale.ROOT)) {
+            case "SEND_BYE" -> "主叫挂断";
+            case "RECV_BYE" -> "被叫挂断";
+            case "CALL_REJECTED" -> "被叫拒接";
+            case "NO_ANSWER" -> "无应答";
+            case "NO_USER_RESPONSE" -> "被叫无响应";
+            case "USER_BUSY" -> "用户忙";
+            case "UNALLOCATED_NUMBER" -> "空号";
+            case "NO_ROUTE_DESTINATION" -> "空号/呼叫不可达";
+            case "USER_NOT_REGISTERED" -> "线路未注册";
+            case "NORMAL_RELEASE", "NORMAL_CLEARING" -> "正常挂断";
+            case "TIMEOUT" -> "呼叫超时";
+            case "CALL_FAILED", "NORMAL_TEMPORARY_FAILURE", "NORMAL_UNSPECIFIED", "RECOVERY_ON_TIMER_EXPIRE" -> "呼叫失败";
+            default -> c;
+        };
+    }
+
+    /**
+     * Whether a hang-up reason means the number can never be reached ({@code UNALLOCATED_NUMBER},
+     * {@code NO_ROUTE_DESTINATION}, or their Chinese wording), so that redialing it is pointless.
+     */
+    public static boolean isUnretryableHangupCause(String cause) {
+        if (cause == null) return false;
+        String lower = cause.trim().toLowerCase(Locale.ROOT);
+        return lower.contains("unallocated_number") || lower.contains("no_route_destination")
+                || lower.contains("空号") || lower.contains("不可达");
+    }
+
+    /**
+     * Chitu tenant (资源组编号) a line's extension belongs to. An explicitly configured {@code tenantId} (then
+     * {@code chituTenantId}) wins; otherwise it is the numeric prefix of a {@code tenant_extension} DN such as
+     * {@code 10021_1002}; failing that, the tenant of the native CTI seats ({@code nativeTenantId}). "" when none is
+     * known.
+     */
+    public static String extractTenantIdFromExtension(String extOrUsername, Map<String, Object> ctiCfg) {
+        Map<String, Object> safe = ctiCfg == null ? Map.of() : ctiCfg;
+        String configured = str(safe.get("tenantId"), "");
+        if (configured.isEmpty()) configured = str(safe.get("chituTenantId"), "");
+        if (!configured.isEmpty()) return configured;
+        String ext = str(extOrUsername, "");
+        int idx = ext.indexOf('_');
+        if (idx > 0) {
+            String prefix = ext.substring(0, idx);
+            boolean numeric = true;
+            for (int i = 0; i < prefix.length(); i++) {
+                if (!Character.isDigit(prefix.charAt(i))) {
+                    numeric = false;
+                    break;
+                }
+            }
+            if (numeric) return prefix;
+        }
+        return str(safe.get("nativeTenantId"), "");
+    }
+
+    /**
+     * Address the recording {@code filename} names, e.g. as pushed by the CTI 589 / 519 / 515 events, or "" when it
+     * cannot be used: not a plain relative path, too long for {@code call_record.audio_path}, or not served from the
+     * configured recording base.
+     */
+    public String buildRemoteRecordingUrl(String filename) {
+        BuiltRecordingUrl built = buildRecordingUrl(filename, resolveRecordAudioBaseUrl(configService.getDecryptedSection("cti")));
+        if (!built.ok() || !isAllowedRemoteRecordingUrl(built.audioUrl())) return "";
+        return built.audioUrl();
+    }
+
+    /**
+     * Look up the Chitu call record of a call whose callId is not known here (for example a SIP line where only the
+     * client's own SIP Call-ID was stored) through {@code POST {base}/6.0.x/query/queryCallRecords}, asking for the
+     * calls of {@code extension} to {@code phone} that began around {@code startedAt}. Of those, the one whose
+     * {@code startStamp} is closest to {@code startedAt} is returned with Chitu's real {@code ctiCallId}, the address
+     * of its recording and its {@code hangupCause}. Failures are reported through
+     * {@link CallRecordMatchResult}, not thrown.
+     */
+    public CallRecordMatchResult queryCallRecordsByExtAndPhone(
+            String tenantId, String extension, String phone, LocalDateTime startedAt) {
+        return queryCallRecordsByExtAndPhone(tenantId, extension, phone, startedAt, null);
+    }
+
+    /**
+     * Same lookup, checked against the answered state of the call when it is known: a call that was never answered
+     * is not matched to a connected call record (and the other way round), so a failed attempt is never given the
+     * recording of a later call to the same number. {@code answered == null} skips the check.
+     */
+    public CallRecordMatchResult queryCallRecordsByExtAndPhone(
+            String tenantId, String extension, String phone, LocalDateTime startedAt, Boolean answered) {
+        String safeTenant = str(tenantId, "");
+        String safeExt = str(extension, "");
+        String safePhone = cleanCalleeNumber(phone);
+        if (safeTenant.isEmpty()) return matchFail(0, "缺少赤兔资源组编号 (tenantId)，无法按分机反查通话记录");
+        if (safeExt.isEmpty()) return matchFail(0, "缺少分机号，无法反查赤兔通话记录");
+        if (safePhone.isEmpty()) return matchFail(0, "缺少被叫号码，无法反查赤兔通话记录");
+        if (startedAt == null) return matchFail(0, "缺少通话开始时间，无法反查赤兔通话记录");
+
+        Map<String, Object> cfg = configService.getDecryptedSection("cti");
+        String queryBaseUrl = resolveRecordQueryBaseUrl(cfg);
+        if (queryBaseUrl.isEmpty()) {
+            return matchFail(0, "赤兔录音查询地址未配置或格式非法");
+        }
+        String urlErr = validateSafeHttpUrl(queryBaseUrl);
+        if (urlErr != null) {
+            return matchFail(0, "赤兔录音查询地址未通过安全校验：" + urlErr);
+        }
+        String audioBaseUrl = resolveRecordAudioBaseUrl(cfg);
+        if (audioBaseUrl.isEmpty()) {
+            return matchFail(0, "赤兔录音播放基址未配置或格式非法");
+        }
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("actionID", UUID.randomUUID().toString());
+        payload.put("tenantId", tenantIdParam(safeTenant));
+        payload.put("extension", safeExt);
+        payload.put("dnis", safePhone);
+        payload.put("startTime", startedAt.minusMinutes(RECORDS_LOOKUP_BEFORE_MIN).format(CDR_TIME_FORMAT));
+        payload.put("endTime", startedAt.plusMinutes(RECORDS_LOOKUP_AFTER_MIN).format(CDR_TIME_FORMAT));
+        payload.put("currentPage", "1");
+        payload.put("pageSize", RECORDS_PAGE_SIZE);
+
+        HttpResponse<String> resp;
+        try {
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(queryBaseUrl + RECORDS_QUERY_PATH))
+                    .timeout(Duration.ofSeconds(RECORD_QUERY_TIMEOUT_SEC))
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .POST(HttpRequest.BodyPublishers.ofString(toJson(payload), StandardCharsets.UTF_8))
+                    .build();
+            resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return matchFail(0, "赤兔通话记录查询被中断");
+        } catch (Exception ex) {
+            log.warn("Chitu call records query transport failed: {}", ex.getClass().getSimpleName());
+            return matchFail(0, "赤兔通话记录查询请求发送失败（" + ex.getClass().getSimpleName() + "）");
+        }
+        return parseCallRecordsResponse(resp, startedAt, answered, audioBaseUrl);
+    }
+
+    /** The tenant as the 6.18 request wants it (Long), or as it was given when it is not a number. */
+    private static Object tenantIdParam(String tenantId) {
+        try {
+            return Long.parseLong(tenantId);
+        } catch (NumberFormatException ex) {
+            // Chitu's own request sample sends the tenant as a string too, so let CTI judge the value
+            return tenantId;
+        }
+    }
+
+    /** Callee number reduced to what CTI was given when dialing (digits, a leading + kept). */
+    private static String cleanCalleeNumber(String phone) {
+        if (phone == null) return "";
+        String digits = NON_PHONE_CHARS_RE.matcher(phone.trim()).replaceAll("");
+        return digits.length() > 32 ? digits.substring(digits.length() - 32) : digits;
+    }
+
+    private static CallRecordMatchResult matchFail(int code, String message) {
+        return new CallRecordMatchResult(false, "", "", "", "", 0, message);
+    }
+
+    CallRecordMatchResult parseCallRecordsResponse(
+            HttpResponse<String> resp, LocalDateTime startedAt, Boolean answered, String audioBaseUrl) {
+        int httpStatus = resp.statusCode();
+        Map<String, Object> body = parseMap(resp.body());
+        if (body.isEmpty() || !body.containsKey("code")) {
+            return matchFail(httpStatus, "赤兔通话记录查询接口返回非 JSON 或缺少 code 字段 (HTTP " + httpStatus + ")");
+        }
+        int code = toInt(body.get("code"), -1);
+        String msg = str(body.get("msg"), str(body.get("message"), "HTTP " + httpStatus));
+        if (httpStatus != 200 || code != 200) {
+            return new CallRecordMatchResult(false, "", "", "", "", 0, msg);
+        }
+        Map<String, Object> picked = pickCallRecord(body.get("data"), startedAt, answered);
+        if (picked == null) {
+            return matchFail(code, "赤兔未返回该分机在时间窗内的通话记录");
+        }
+        String ctiCallId = recordText(picked, "ctiCallId", "callId", "callID", "call_id");
+        if (ctiCallId.length() > MAX_CALL_ID_LEN) ctiCallId = "";
+        BuiltRecordingUrl built = buildRecordingUrl(recordText(picked, "filename", "fileName"), audioBaseUrl);
+        String audioUrl = built.ok() && isAllowedRemoteRecordingUrl(built.audioUrl()) ? built.audioUrl() : "";
+        return new CallRecordMatchResult(true, ctiCallId, built.filename(), audioUrl,
+                recordText(picked, "hangupCause"), toInt(picked.get("billsec"), 0), msg);
+    }
+
+    /**
+     * The row of the 6.18 {@code data} array that describes the call: among the rows that carry a callId or a
+     * recording and could belong to a call with the known {@code answered} state, the one whose {@code startStamp}
+     * is closest to {@code startedAt}; when no row has a readable start time, the first such row.
+     */
+    private static Map<String, Object> pickCallRecord(Object data, LocalDateTime startedAt, Boolean answered) {
+        if (!(data instanceof List<?> rows)) return null;
+        Map<String, Object> nearest = null;
+        Map<String, Object> firstUsable = null;
+        long nearestDistanceMs = Long.MAX_VALUE;
+        for (Object row : rows) {
+            if (!(row instanceof Map<?, ?>)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> record = (Map<String, Object>) row;
+            if (recordText(record, "ctiCallId", "callId", "callID", "call_id").isEmpty()
+                    && recordText(record, "filename", "fileName").isEmpty()) {
+                continue;
+            }
+            if (!answerStateAgrees(record, answered)) continue;
+            if (firstUsable == null) firstUsable = record;
+            LocalDateTime started = parseCdrTime(record.get("startStamp"));
+            if (started == null) continue;
+            long distanceMs = Math.abs(Duration.between(startedAt, started).toMillis());
+            if (nearest == null || distanceMs < nearestDistanceMs) {
+                nearest = record;
+                nearestDistanceMs = distanceMs;
+            }
+        }
+        return nearest != null ? nearest : firstUsable;
+    }
+
+    /**
+     * Whether a call record row can describe a call whose answered state is known. An unanswered call is never given
+     * a connected call's record, nor the other way round. A row that does not say whether it was answered (no answer
+     * stamp and no billsec), or an unknown state ({@code answered == null}), always can.
+     */
+    private static boolean answerStateAgrees(Map<String, Object> record, Boolean answered) {
+        if (answered == null) return true;
+        boolean hasAnswerStamp = parseCdrTime(record.get("answerStamp")) != null;
+        int billsec = record.get("billsec") == null || String.valueOf(record.get("billsec")).isBlank()
+                ? -1 : toInt(record.get("billsec"), -1);
+        if (answered) {
+            return billsec != 0 || hasAnswerStamp;
+        }
+        return billsec <= 0 && !hasAnswerStamp;
+    }
+
+    /** First non-blank value among {@code keys} of a call record row, or "". */
+    private static String recordText(Map<String, Object> record, String... keys) {
+        for (String key : keys) {
+            String value = str(record.get(key), "");
+            if (!value.isEmpty() && !"null".equalsIgnoreCase(value)) return value;
+        }
+        return "";
+    }
+
+    /** Start / answer / end time of a call record: {@code yyyy-MM-dd HH:mm:ss}, ISO, or epoch seconds / millis. */
+    private static LocalDateTime parseCdrTime(Object raw) {
+        if (raw == null) return null;
+        if (raw instanceof Number n) return epochTime(n.longValue());
+        String s = String.valueOf(raw).trim();
+        if (s.isEmpty() || "null".equalsIgnoreCase(s)) return null;
+        try {
+            return LocalDateTime.parse(s.replace(' ', 'T'));
+        } catch (Exception ignored) {
+        }
+        try {
+            return epochTime(Long.parseLong(s));
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static LocalDateTime epochTime(long epoch) {
+        long millis = epoch < 100_000_000_000L ? epoch * 1000L : epoch;
+        return Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDateTime();
+    }
+
+    /** First non-blank {@code filename} of the {@code data} array, or "" when there is none. */
+    private static String firstRecordFilename(Object data) {
+        if (!(data instanceof List<?> items)) return "";
+        for (Object item : items) {
+            if (item instanceof Map<?, ?> record) {
+                Object filename = record.get("filename");
+                if (filename != null && !String.valueOf(filename).isBlank()) {
+                    return String.valueOf(filename);
+                }
+            }
+        }
+        return "";
+    }
+
+    /**
+     * Recording path reported by Chitu as a relative one (leading slashes dropped). Anything that could escape the
+     * recording root or break the URL is rejected by returning "": "..", backslashes, control characters, whitespace
+     * and a trailing slash.
+     */
+    static String sanitizeRecordFilename(String raw) {
+        if (raw == null) return "";
+        String name = raw.replaceAll("^/+", "");
+        if (name.isEmpty() || name.endsWith("/") || name.contains("..")) return "";
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '\\' || Character.isISOControl(c) || Character.isWhitespace(c) || Character.isSpaceChar(c)) return "";
+        }
+        return name;
+    }
+
+    /** Percent-encode every path segment of {@code path}, leaving the {@code /} separators intact. */
+    private static String encodePathSegments(String path) {
+        StringBuilder out = new StringBuilder(path.length());
+        for (String segment : path.split("/", -1)) {
+            if (!out.isEmpty()) out.append('/');
+            for (byte b : segment.getBytes(StandardCharsets.UTF_8)) {
+                int c = b & 0xFF;
+                boolean unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                        || c == '-' || c == '.' || c == '_' || c == '~';
+                if (unreserved) {
+                    out.append((char) c);
+                } else {
+                    out.append('%')
+                            .append(Character.toUpperCase(Character.forDigit((c >>> 4) & 0xF, 16)))
+                            .append(Character.toUpperCase(Character.forDigit(c & 0xF, 16)));
+                }
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * Explicitly configured base URL reduced to {@code scheme://host[:port][/prefix]} without trailing slashes, or ""
+     * when it is blank or not a plain http(s) URL: credentials, a query or fragment, other schemes and values that
+     * do not parse are all rejected.
+     */
+    private static String configuredHttpBase(String raw) {
+        if (raw == null || raw.isBlank()) return "";
+        String base = raw.trim().replaceAll("/+$", "");
+        String scheme = schemeOf(base);
+        boolean http = "http".equals(scheme) || "https".equals(scheme);
+        return http && base.indexOf('?') < 0 && base.indexOf('#') < 0 && hostOrNull(base) != null ? base : "";
+    }
+
+    /** Lower-cased scheme of the URL, or "" when it has none or cannot be parsed. */
+    private static String schemeOf(String rawUrl) {
+        try {
+            String scheme = URI.create(rawUrl.trim()).getScheme();
+            return scheme == null ? "" : scheme.toLowerCase(Locale.ROOT);
+        } catch (Exception ex) {
+            return "";
+        }
+    }
+
+    /**
+     * Host of an http(s)/ws(s) URL (lower-case, IPv6 literals keep their brackets), or null when the URL is blank,
+     * carries credentials, uses another scheme or cannot be parsed.
+     */
+    private static String hostOrNull(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return null;
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            boolean known = scheme.equals("http") || scheme.equals("https") || scheme.equals("ws") || scheme.equals("wss");
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            if (!known || host.isEmpty() || uri.getUserInfo() != null) return null;
+            return host;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
     protected HttpResponse<String> postEncrypted(
             String baseUrl,
             String path,
@@ -527,13 +1097,13 @@ public class ChituCtiClient {
         }
     }
 
-    private String str(Object v, String def) {
+    private static String str(Object v, String def) {
         if (v == null) return def;
         String s = String.valueOf(v).trim();
         return s.isEmpty() ? def : s;
     }
 
-    private int toInt(Object v, int def) {
+    private static int toInt(Object v, int def) {
         if (v instanceof Number n) return n.intValue();
         try {
             return Integer.parseInt(String.valueOf(v).trim());

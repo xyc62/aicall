@@ -70,12 +70,15 @@ public class CallRecordController {
 
     @GetMapping("/calls/records/{callUuid}/audio")
     public ResponseEntity<byte[]> streamAudio(@PathVariable String callUuid, HttpServletRequest req) {
-        byte[] wav = recordService.getRecordingAudio(AuthContext.get(req), callUuid);
+        // Served as whatever the recording really is (the runtime's WAV, or Chitu's MP3/WAV/OGG once synced)
+        CallRecordService.AudioPayload audio = recordService.getRecordingAudioPayload(AuthContext.get(req), callUuid);
+        String safeName = callUuid.replaceAll("[^A-Za-z0-9_-]", "");
         return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + callUuid.replaceAll("[^A-Za-z0-9_-]", "") + ".wav\"")
+                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + safeName + "." + audio.extension() + "\"")
                 .header(HttpHeaders.CACHE_CONTROL, "no-store, no-cache, must-revalidate, max-age=0")
-                .contentType(MediaType.parseMediaType("audio/wav"))
-                .body(wav);
+                .header("X-Content-Type-Options", "nosniff")
+                .contentType(MediaType.parseMediaType(audio.contentType()))
+                .body(audio.bytes());
     }
 
     @GetMapping("/stats/dashboard")

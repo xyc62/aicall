@@ -56,7 +56,8 @@ public class AuthInterceptor implements HandlerInterceptor {
         if (uri.equals("/api/v1/auth/login")
                 || uri.equals("/api/v1/health")
                 || ("POST".equalsIgnoreCase(req.getMethod())
-                    && uri.matches("^/api/v1/open/valid-phone/[a-f0-9]{32}$"))) {
+                    && (uri.matches("^/api/v1/open/valid-phone/[a-f0-9]{32}$")
+                        || uri.equals("/api/v1/webhook/chitu/events")))) {
             return true;
         }
 

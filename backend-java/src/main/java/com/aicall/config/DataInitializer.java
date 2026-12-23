@@ -214,7 +214,9 @@ public class DataInitializer implements ApplicationRunner {
                 "timeoutSec", 8,
                 "defaultTransferTarget", "",
                 "hangupAfterTransfer", true,
-                "hangupDelaySec", 2
+                "hangupDelaySec", 2,
+                "recordQueryBaseUrl", "",
+                "recordAudioBaseUrl", ""
         ));
         configService.seedIfAbsent("webhook", mapOf(
                 "enabled", false,

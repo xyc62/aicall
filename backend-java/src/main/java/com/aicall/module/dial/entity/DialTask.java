@@ -16,6 +16,7 @@ public class DialTask {
     private Long scriptId;
     private Long lineId;
     private String status;
+    private String pauseReason;
     private Integer concurrency;
     private String scheduleJson;
     private String retryJson;
@@ -40,6 +41,8 @@ public class DialTask {
     public void setLineId(Long lineId) { this.lineId = lineId; }
     public String getStatus() { return status; }
     public void setStatus(String status) { this.status = status; }
+    public String getPauseReason() { return pauseReason; }
+    public void setPauseReason(String pauseReason) { this.pauseReason = pauseReason; }
     public Integer getConcurrency() { return concurrency; }
     public void setConcurrency(Integer concurrency) { this.concurrency = concurrency; }
     public String getScheduleJson() { return scheduleJson; }

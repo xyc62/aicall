@@ -39,6 +39,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * - Non-blocking serialized async WebSocket writes with timeout (never blocks onText listener or lifecycleLock).
  * - Immediate conflict circuit-breaker on messageId=4500 (reason=1) or errorCode 33/34 to prevent CRM kick-wars.
  * - Phone-verified monitored call matching so delayed hangup never terminates a subsequent call on the same seat.
+ * - Call events (505 / 506 / 515 / 519 / 588 / 589 / 4500) are handed to {@link CtiEventListener}s on a private
+ *   dispatcher thread, never on the WebSocket reader, so a slow or failing listener cannot affect dial / hang-up.
  */
 @Service
 public class ChituNativeCtiWsClient {
@@ -49,6 +51,13 @@ public class ChituNativeCtiWsClient {
     private static final int RECONNECT_INTERVAL_SEC = 10;
     private static final long PONG_TIMEOUT_MS = 65_000L;
     private static final int MAX_FRAME_CHARS = 262_144;
+    /** Call id keys in the order a message is read: the WebSocket / CRM spellings first, then the HTTP CDR ones. */
+    private static final String[] CALL_ID_KEYS = {"callID", "callId", "call_id", "ctiCallId", "uuid"};
+    /** Recording path keys, looked up in {@code attachDatas} first and then at the top level of a message. */
+    private static final String[] RECORDING_FILE_KEYS = {"fileName", "filename", "recordFile", "record_file"};
+    /** Peer number keys; {@code desinationNumber} is the spelling Chitu's FreeSWITCH CDR sends. */
+    private static final String[] OTHER_DN_KEYS = {"otherDN", "DNIS", "dnis", "ANI", "ani",
+            "desinationNumber", "destinationNumber", "originalDnis", "callerIdNumber", "originalAni"};
 
     public record MonitoredCall(
             String agentDn,
@@ -63,6 +72,46 @@ public class ChituNativeCtiWsClient {
     public record NativeDialResult(boolean accepted, String callId, int code, String message) {}
 
     public record NativeActionResult(boolean accepted, int code, String message, String callId) {}
+
+    /**
+     * Receives the call events (v6.0.x section 5) the CTI pushes on the WebSocket: 505 / 506 / 588 (call progress),
+     * 589 / 519 / 515 (recording started / stopped, call released) and 4500 (seat logged out by CTI).
+     *
+     * Listeners are told about events one at a time, in arrival order, on a thread owned by this client, so they
+     * never run on the WebSocket reader and whatever they do or throw cannot disturb dialling, hang-up or the
+     * conflict circuit breaker. Register from a {@code @PostConstruct} (or a setter) rather than through a
+     * constructor: this client sits below the CTI bridge, and a constructor-injected listener would close a cycle.
+     */
+    @FunctionalInterface
+    public interface CtiEventListener {
+        void onCtiCallEvent(CtiCallEvent event);
+    }
+
+    /**
+     * One CTI call event with the fields the supported messages have in common; whatever a message does not carry
+     * is "" (text) or 0 (numbers).
+     *
+     * @param agentDn     seat the event is about: {@code thisDN}, or {@code agentDN} for the 588 monitoring event
+     * @param extension   extension of that seat ({@code monitorExtension} for 588)
+     * @param otherDn     peer number: {@code otherDN}, else {@code DNIS}, else a CDR's {@code desinationNumber}
+     * @param hangupCause {@code attachDatas.hangupCause} of the 515 release event
+     * @param fileName    recording path of the 589 / 519 / 515 events ({@code fileName}, or a CDR's {@code recordFile})
+     * @param durationSec {@code duration} of the 519 event, else a CDR's {@code billsec}
+     * @param reasonCode  {@code reasonCode} of 588, or the {@code reason} of 4500 (1 = signed in elsewhere, 2 = account closed)
+     */
+    public record CtiCallEvent(
+            int messageId,
+            String tenantId,
+            String agentDn,
+            String extension,
+            String otherDn,
+            String callId,
+            int callType,
+            String hangupCause,
+            String fileName,
+            int durationSec,
+            int reasonCode
+    ) {}
 
     private static class PendingRequest {
         final int expectedMessageId;
@@ -400,6 +449,18 @@ public class ChituNativeCtiWsClient {
     private final Map<String, SeatSession> sessions = new ConcurrentHashMap<>();
     private final Map<String, MonitoredCall> monitoredCallsByAgent = new ConcurrentHashMap<>();
     private final Object lifecycleLock = new Object();
+    private final CopyOnWriteArrayList<CtiEventListener> ctiEventListeners = new CopyOnWriteArrayList<>();
+    /** Bounded single-thread queue so listeners see CTI events in order without unbounded memory growth. */
+    private final ExecutorService ctiEventDispatcher = new java.util.concurrent.ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<>(1024),
+            r -> {
+                Thread t = new Thread(r, "chitu-native-cti-events");
+                t.setDaemon(true);
+                return t;
+            },
+            (r, ex) -> log.warn("Chitu CTI event queue full (1024), dropping event")
+    );
 
     private volatile boolean enabled = false;
     private volatile String mode = MODE_MONITOR_HANGUP;
@@ -440,6 +501,21 @@ public class ChituNativeCtiWsClient {
             closeAllSessionsLocked();
         }
         scheduler.shutdownNow();
+        ctiEventDispatcher.shutdownNow();
+    }
+
+    /** Start delivering the CTI call events (505 / 506 / 515 / 519 / 588 / 589 / 4500) to {@code listener}. */
+    public void addCtiEventListener(CtiEventListener listener) {
+        if (listener != null) {
+            ctiEventListeners.addIfAbsent(listener);
+        }
+    }
+
+    /** Stop delivering CTI call events to {@code listener}; safe to call for a listener that was never added. */
+    public void removeCtiEventListener(CtiEventListener listener) {
+        if (listener != null) {
+            ctiEventListeners.remove(listener);
+        }
     }
 
     /**
@@ -880,10 +956,12 @@ public class ChituNativeCtiWsClient {
                             true, messageId, messageId == 505 ? "赤兔 CTI 已开始拨号" : "赤兔 CTI 呼叫已建立", callId
                     ));
                 }
+                dispatchCtiEvent(messageId, msg);
             }
             case 515 -> {
                 String callId = str(msg.get("callID"), "");
                 sess.clearActiveCall(callId);
+                dispatchCtiEvent(messageId, msg);
             }
             case 588 -> {
                 // Monitored seat status event (v6.0.x 5.19)
@@ -903,6 +981,11 @@ public class ChituNativeCtiWsClient {
                         monitoredCallsByAgent.remove(agentDn);
                     }
                 }
+                dispatchCtiEvent(messageId, msg);
+            }
+            case 589, 519 -> {
+                // Recording started (589) / stopped (519): the fileName is how a call's remote recording is learned
+                dispatchCtiEvent(messageId, msg);
             }
             case 8888 -> {
                 int refId = toInt(msg.get("referenceID"), -1);
@@ -919,11 +1002,17 @@ public class ChituNativeCtiWsClient {
                         ? "检测到该坐席在 CRM 或其他位置登录 (4500 reason=1)，已停止自动重连避免顶号"
                         : "坐席账号被注销 (4500 reason=" + reason + ")，已停止自动重连";
                 sess.failAllPending(sess.lastStatus);
-                log.warn("Chitu native CTI seat {} halted due to 4500 (reason={})", sess.seatDn, reason);
+                String reasonText = reason == 1
+                        ? "坐席在其他位置登陆（他处登录/被顶）"
+                        : reason == 2 ? "坐席账号被注销" : "未知注销原因";
+                log.warn("Chitu native CTI seat {} (thisDN={}, extension={}) halted due to 4500 (reason={}：{})",
+                        sess.seatDn, str(msg.get("thisDN"), sess.seatDn), str(msg.get("extension"), sess.extension),
+                        reason, reasonText);
                 WebSocket ws = sess.webSocket;
                 sess.webSocket = null;
                 sess.connected = false;
                 if (ws != null) closeSocketQuietly(ws, "Conflict halted");
+                dispatchCtiEvent(messageId, msg);
             }
             case 9999 -> {
                 int errMsgId = toInt(msg.get("errorMessageId"), -1);
@@ -947,6 +1036,117 @@ public class ChituNativeCtiWsClient {
                 // Other informational events ignored safely
             }
         }
+    }
+
+    // ==================== CTI call event listeners ====================
+
+    /**
+     * Hands {@code event} to the listeners, one listener after another on the dispatcher thread, in the order the
+     * events arrived. Never throws and never waits: the WebSocket reader goes straight back to the dial / hang-up
+     * protocol, and a listener that fails only logs.
+     */
+    private void dispatchCtiEvent(int messageId, Map<String, Object> msg) {
+        if (ctiEventListeners.isEmpty()) return;
+        final CtiCallEvent event;
+        try {
+            event = toCtiEvent(messageId, msg);
+        } catch (Exception ex) {
+            log.debug("Chitu CTI event {} could not be read: {}", messageId, ex.toString());
+            return;
+        }
+        try {
+            ctiEventDispatcher.execute(() -> {
+                for (CtiEventListener listener : ctiEventListeners) {
+                    try {
+                        listener.onCtiCallEvent(event);
+                    } catch (Exception ex) {
+                        log.debug("Chitu CTI event {} listener failed ({}): {}", event.messageId(),
+                                ex.getClass().getSimpleName(), ex.getMessage());
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // The client is shutting down: nothing is left to notify
+        }
+    }
+
+    /**
+     * Ingest a CTI event or CDR push received over HTTP webhook and route it through the same ordered
+     * listener pipeline used by the 8097 WebSocket client.
+     *
+     * @return {@code true} if the payload was recognized as a supported call event / CDR and dispatched
+     */
+    public boolean ingestWebhookPayload(Map<String, Object> msg) {
+        if (msg == null || msg.isEmpty()) return false;
+        int messageId = toInt(msg.get("messageId"), toInt(msg.get("messageID"), 0));
+        if (messageId == 505 || messageId == 506 || messageId == 515 || messageId == 519
+                || messageId == 588 || messageId == 589 || messageId == 4500) {
+            dispatchCtiEvent(messageId, msg);
+            return true;
+        }
+        // Fallback for CDR-style HTTP pushes without a supported messageId (carrying callId + recording/hangup fields).
+        // A Chitu 6.0.x FreeSWITCH CDR names the call ctiCallId, the recording recordFile and says how the call ended
+        // through hangupCause / endStamp / sipCode / hangupDisposition.
+        String callId = callIdOf(msg);
+        boolean hasCdrSignal = !recordingFileOf(mapValue(msg.get("attachDatas")), msg).isEmpty()
+                || !str(msg.get("hangupCause"), "").isEmpty()
+                || !str(msg.get("endStamp"), "").isEmpty()
+                || !str(msg.get("sipCode"), "").isEmpty()
+                || !str(msg.get("hangupDisposition"), "").isEmpty();
+        if (!callId.isEmpty() && hasCdrSignal) {
+            dispatchCtiEvent(515, msg);
+            return true;
+        }
+        return false;
+    }
+
+    /** Event view of a server message; fields the message does not carry are "" or 0. */
+    private CtiCallEvent toCtiEvent(int messageId, Map<String, Object> msg) {
+        Map<String, Object> attach = mapValue(msg.get("attachDatas"));
+        boolean monitored = messageId == 588;
+        String extension = str(monitored ? msg.get("monitorExtension") : msg.get("extension"), "");
+        if (monitored && extension.isEmpty()) extension = str(msg.get("extension"), "");
+        String fileName = recordingFileOf(attach, msg);
+        String otherDn = firstOf(msg, OTHER_DN_KEYS);
+        String callId = callIdOf(msg);
+        String hangupCause = str(attach.get("hangupCause"), str(msg.get("hangupCause"), ""));
+        String agentDn = str(monitored ? msg.get("agentDN") : msg.get("thisDN"), str(msg.get("agent"), ""));
+        int durationSec = toInt(msg.get("duration"), toInt(msg.get("second"), 0));
+        if (durationSec == 0) durationSec = toInt(msg.get("billsec"), 0);
+        int callType = toInt(msg.get("callType"), 0);
+        if (callType == 0) callType = toInt(msg.get("ctiCallType"), 0);
+        return new CtiCallEvent(
+                messageId,
+                str(msg.get("tenantID"), str(msg.get("tenantId"), "")),
+                agentDn,
+                extension,
+                otherDn,
+                callId,
+                callType,
+                hangupCause,
+                fileName,
+                durationSec,
+                messageId == 4500 ? toInt(msg.get("reason"), 0) : toInt(msg.get("reasonCode"), 0)
+        );
+    }
+
+    /** {@code attachDatas} as a map, whether the CTI sends it as a JSON object or as a JSON string. */
+    private Map<String, Object> mapValue(Object raw) {
+        if (raw instanceof Map<?, ?> values) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            values.forEach((k, v) -> {
+                if (k != null) out.put(String.valueOf(k), v);
+            });
+            return out;
+        }
+        if (raw instanceof String s && !s.isBlank()) {
+            try {
+                Map<String, Object> parsed = objectMapper.readValue(s, new TypeReference<>() {});
+                return parsed != null ? parsed : Map.of();
+            } catch (Exception ignored) {
+            }
+        }
+        return Map.of();
     }
 
     private void completePendingRequest(
@@ -1196,6 +1396,30 @@ public class ChituNativeCtiWsClient {
         if (a.equals(cleanTarget)) return true;
         int tail = Math.min(11, Math.min(a.length(), cleanTarget.length()));
         return tail >= 7 && a.substring(a.length() - tail).equals(cleanTarget.substring(cleanTarget.length() - tail));
+    }
+
+    /** Call id of a CTI message or CDR: the first of {@code CALL_ID_KEYS} that is set. */
+    private static String callIdOf(Map<String, Object> msg) {
+        return firstOf(msg, CALL_ID_KEYS);
+    }
+
+    /**
+     * Recording path of a message: the first of {@code RECORDING_FILE_KEYS} set in {@code attachDatas}, else the
+     * first one set at the top level of the message.
+     */
+    private static String recordingFileOf(Map<String, Object> attach, Map<String, Object> msg) {
+        String fileName = firstOf(attach, RECORDING_FILE_KEYS);
+        return fileName.isEmpty() ? firstOf(msg, RECORDING_FILE_KEYS) : fileName;
+    }
+
+    /** Trimmed value of the first of {@code keys} that is set in {@code map}; "" when none of them is. */
+    private static String firstOf(Map<String, Object> map, String... keys) {
+        if (map == null) return "";
+        for (String key : keys) {
+            String value = str(map.get(key), "");
+            if (!value.isEmpty()) return value;
+        }
+        return "";
     }
 
     private static String str(Object v, String def) {
