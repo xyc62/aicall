@@ -100,6 +100,24 @@ public class BotController {
         return R.ok(botService.compileAndReload(AuthContext.get(req), id, true));
     }
 
+    @RequireAdmin
+    @PostMapping("/scripts/{id}/approve")
+    public R<Map<String, Object>> approveScript(@PathVariable Long id, HttpServletRequest req) {
+        return R.ok(botService.approveScript(AuthContext.get(req), id));
+    }
+
+    @RequireAdmin
+    @PostMapping("/scripts/{id}/reject")
+    public R<Map<String, Object>> rejectScript(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> body, HttpServletRequest req) {
+        String reason = body == null || body.get("reason") == null ? "" : String.valueOf(body.get("reason"));
+        return R.ok(botService.rejectScript(AuthContext.get(req), id, reason));
+    }
+
+    @PostMapping("/scripts/{id}/submit-review")
+    public R<Map<String, Object>> submitReview(@PathVariable Long id, HttpServletRequest req) {
+        return R.ok(botService.submitScriptForReview(AuthContext.get(req), id));
+    }
+
     @GetMapping("/scripts/{id}/export")
     public R<Map<String, Object>> exportScript(@PathVariable Long id, HttpServletRequest req) {
         return R.ok(botService.exportScript(AuthContext.get(req), id));

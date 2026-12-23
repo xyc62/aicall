@@ -147,7 +147,8 @@ public class BotScriptService {
         s.setOwnerUserId(user.id());
         s.setName(name);
         s.setCategory(category);
-        s.setStatus("draft");
+        // 新建话术须先经管理员审核
+        s.setStatus(user.isAdmin() ? "draft" : "pending_review");
         s.setEnabled(0);
         s.setIndustry(truncateStr(str(body.get("industry"), "企业服务"), 64));
         s.setSubIndustry(truncateStr(str(body.get("subIndustry"), "广告推广"), 64));
@@ -354,6 +355,10 @@ public class BotScriptService {
      */
     public Map<String, Object> compileAndReload(AuthUser user, Long scriptId, boolean publish) {
         BotScript s = requireScriptWritable(user, scriptId);
+        // 未过审话术仅管理员可编译重载/发布
+        if (!user.isAdmin() && ("pending_review".equals(s.getStatus()) || "rejected".equals(s.getStatus()))) {
+            throw new BizException(403, "话术尚未通过管理员审核，无法重载或发布");
+        }
         BotScriptRevision latest = ensureLatestRevision(s, user.username());
         List<BotKnowledge> kbs = knowledgeMapper.selectList(new LambdaQueryWrapper<BotKnowledge>()
                 .eq(BotKnowledge::getTenantId, user.tenantId())
@@ -396,6 +401,49 @@ public class BotScriptService {
         out.put("runtimeSynced", runtimeLoaded);
         out.put("runtimeSync", runtimeSync);
         return out;
+    }
+
+    /** 管理员审核：通过后话术回到 draft，可继续编辑与发布 */
+    public Map<String, Object> approveScript(AuthUser user, Long scriptId) {
+        BotScript s = requireScriptWritable(user, scriptId);
+        if (!"pending_review".equals(s.getStatus()) && !"rejected".equals(s.getStatus())) {
+            throw new BizException(422, "该话术不在待审核状态");
+        }
+        s.setStatus("draft");
+        s.setUpdatedAt(LocalDateTime.now());
+        scriptMapper.updateById(s);
+        auditLogService.record(user.username(), "BOT_SCRIPT_APPROVE", "bot_script", String.valueOf(scriptId),
+                "审核通过话术 " + s.getName());
+        return Map.of("id", scriptId, "status", s.getStatus());
+    }
+
+    /** 管理员审核：驳回后创建者可修改后重新提交 */
+    public Map<String, Object> rejectScript(AuthUser user, Long scriptId, String reason) {
+        BotScript s = requireScriptWritable(user, scriptId);
+        if (!"pending_review".equals(s.getStatus())) {
+            throw new BizException(422, "该话术不在待审核状态");
+        }
+        s.setStatus("rejected");
+        s.setEnabled(0);
+        s.setUpdatedAt(LocalDateTime.now());
+        scriptMapper.updateById(s);
+        auditLogService.record(user.username(), "BOT_SCRIPT_REJECT", "bot_script", String.valueOf(scriptId),
+                "驳回话术 " + s.getName() + (reason == null || reason.isBlank() ? "" : "：" + reason));
+        return Map.of("id", scriptId, "status", s.getStatus());
+    }
+
+    /** 创建者重新提交审核 */
+    public Map<String, Object> submitScriptForReview(AuthUser user, Long scriptId) {
+        BotScript s = requireScriptWritable(user, scriptId);
+        if (!"rejected".equals(s.getStatus()) && !"draft".equals(s.getStatus())) {
+            throw new BizException(422, "仅草稿或已驳回的话术可提交审核");
+        }
+        s.setStatus("pending_review");
+        s.setUpdatedAt(LocalDateTime.now());
+        scriptMapper.updateById(s);
+        auditLogService.record(user.username(), "BOT_SCRIPT_SUBMIT_REVIEW", "bot_script", String.valueOf(scriptId),
+                "提交话术审核 " + s.getName());
+        return Map.of("id", scriptId, "status", s.getStatus());
     }
 
     @Transactional
@@ -478,7 +526,8 @@ public class BotScriptService {
         s.setOwnerUserId(user.id());
         s.setName(name);
         s.setCategory(category);
-        s.setStatus("draft");
+        // 导入话术同样须先经管理员审核
+        s.setStatus(user.isAdmin() ? "draft" : "pending_review");
         s.setEnabled(0);
         s.setIndustry(industry);
         s.setSubIndustry(subIndustry);
