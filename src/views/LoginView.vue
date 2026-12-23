@@ -36,10 +36,6 @@
             <el-checkbox v-model="agreed">已阅读并同意《平台服务协议》与《隐私政策》</el-checkbox>
           </el-form-item>
           <el-button type="primary" :loading="submitting" style="width: 100%; height: 40px" @click="handleLogin">登录工作台</el-button>
-          <div v-if="isDev" class="quick-roles">
-            <el-button size="small" text type="primary" @click="fillRole('admin')">填充管理员</el-button>
-            <el-button size="small" text @click="fillRole('zhangsan')">填充普通坐席</el-button>
-          </div>
         </el-form>
 
         <div v-else class="qr-box">
@@ -83,12 +79,6 @@ const account = ref(isDev ? 'admin' : '')
 const password = ref(isDev ? 'admin123456' : '')
 const agreed = ref(true)
 const submitting = ref(false)
-
-function fillRole(u: 'admin' | 'zhangsan') {
-  if (!isDev) return
-  account.value = u
-  password.value = u === 'admin' ? 'admin123456' : '123456'
-}
 
 function resolveSafeRedirect(profile: { isAdmin: boolean; isSuperAdmin?: boolean; role?: string }): string {
   const isSuper = Boolean(profile.isSuperAdmin || profile.role === 'SUPER_ADMIN')
@@ -197,12 +187,6 @@ async function handleLogin() {
   display: flex;
   justify-content: space-between;
   align-items: center;
-}
-.quick-roles {
-  margin-top: 10px;
-  display: flex;
-  justify-content: center;
-  gap: 12px;
 }
 .login-head h2 { margin: 0; font-size: 18px; }
 .qr-box {
