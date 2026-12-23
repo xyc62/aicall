@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
 
 @Service
 public class VoiceProfileService {
-    private static final Pattern SAFE_USERNAME_RE = Pattern.compile("^[A-Za-z0-9_.-]{2,48}$");
+    private static final Pattern SAFE_USERNAME_RE = Pattern.compile("^[A-Za-z0-9_.@-]{2,64}$");
     private static final Pattern SAFE_PROVIDER_ID_RE = Pattern.compile("^[A-Za-z0-9_.:-]{3,128}$");
     private static final int MAX_BASE64_LEN = 16_800_000;
 
@@ -93,7 +93,7 @@ public class VoiceProfileService {
         if (allowAdminOptions && actor.isAdmin() && !trim(req.username()).isEmpty()) {
             String candidate = trim(req.username());
             if (!SAFE_USERNAME_RE.matcher(candidate).matches()) {
-                throw new BizException(422, "归属账号标识仅支持字母、数字、下划线或点号");
+                throw new BizException(422, "归属账号标识仅支持字母、数字、下划线、短横线、@ 或点号");
             }
             SysUser found = userMapper.selectOne(new LambdaQueryWrapper<SysUser>()
                     .eq(SysUser::getUsername, candidate));
