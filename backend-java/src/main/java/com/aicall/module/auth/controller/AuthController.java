@@ -86,7 +86,35 @@ public class AuthController {
         String ipKey = "ip:" + resolveClientIp(httpReq);
         checkLoginRateLimit(accountKey, ipKey);
 
-        SysUser user = userQueryService.findByUsername(uname);
+        // 用户名按企业内唯一；重名时可用「用户名@企业编码」指定企业
+        String loginName = uname;
+        Long tenantFilter = null;
+        int at = uname.lastIndexOf('@');
+        if (at > 0 && at < uname.length() - 1) {
+            SysTenant hinted = tenantService.findByCode(uname.substring(at + 1));
+            if (hinted != null) {
+                tenantFilter = hinted.getId();
+                loginName = uname.substring(0, at);
+            }
+        }
+        final Long tenantFilterFinal = tenantFilter;
+        List<SysUser> candidates;
+        if (tenantFilterFinal != null) {
+            // 新建用户的登录名已带企业编码后缀，优先按完整用户名在该企业内精确匹配
+            SysUser exact = userQueryService.findByUsernameInTenant(tenantFilterFinal, uname);
+            if (exact != null) {
+                candidates = List.of(exact);
+            } else {
+                candidates = userQueryService.findAllByUsername(loginName).stream()
+                        .filter(c -> tenantFilterFinal.equals(c.getTenantId())).toList();
+            }
+        } else {
+            candidates = userQueryService.findAllByUsername(loginName);
+        }
+        if (candidates.size() > 1) {
+            throw new BizException(409, "该用户名在多个企业存在，请使用「用户名@企业编码」登录");
+        }
+        SysUser user = candidates.isEmpty() ? null : candidates.get(0);
         if (user == null || user.getEnabled() == null || user.getEnabled() == 0
                 || !passwordEncoder.matches(req.password(), user.getPasswordHash())) {
             recordLoginFailure(accountKey, ipKey);

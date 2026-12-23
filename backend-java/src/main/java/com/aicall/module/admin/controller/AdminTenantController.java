@@ -153,9 +153,6 @@ public class AdminTenantController {
             if (!USERNAME_RE.matcher(adminUsername).matches()) {
                 throw new BizException(422, "管理员账号仅允许字母/数字/._-@，长度 2-64");
             }
-            if (userQueryService.findByUsername(adminUsername) != null) {
-                throw new BizException(409, "管理员账号已存在: " + adminUsername);
-            }
             if (req.adminPassword() == null || req.adminPassword().length() < 6 || req.adminPassword().length() > 64) {
                 throw new BizException(422, "初始管理员密码长度须为 6-64 位");
             }

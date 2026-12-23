@@ -29,4 +29,15 @@ public class UserQueryService {
         return userMapper.selectOne(new LambdaQueryWrapper<SysUser>()
                 .eq(SysUser::getUsername, username));
     }
+
+    public SysUser findByUsernameInTenant(Long tenantId, String username) {
+        return userMapper.selectOne(new LambdaQueryWrapper<SysUser>()
+                .eq(SysUser::getTenantId, tenantId)
+                .eq(SysUser::getUsername, username));
+    }
+
+    public java.util.List<SysUser> findAllByUsername(String username) {
+        return userMapper.selectList(new LambdaQueryWrapper<SysUser>()
+                .eq(SysUser::getUsername, username));
+    }
 }

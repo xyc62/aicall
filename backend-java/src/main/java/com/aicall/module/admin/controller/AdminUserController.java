@@ -148,8 +148,16 @@ public class AdminUserController {
         if (!USERNAME_RE.matcher(uname).matches()) {
             throw new BizException(422, "用户名仅允许字母/数字/._-@，长度 2-64");
         }
-        if (userQueryService.findByUsername(uname) != null) {
-            throw new BizException(409, "用户名已存在: " + uname);
+        // 自动附加企业编码后缀，保证登录名全平台可直接唯一定位（如 zhangsan@t001）
+        String tenantSuffix = "@" + tenant.getCode();
+        if (!uname.endsWith(tenantSuffix)) {
+            uname = uname + tenantSuffix;
+        }
+        if (uname.length() > 64) {
+            throw new BizException(422, "用户名附加企业编码后超长（最多 64 字符）: " + uname);
+        }
+        if (userQueryService.findByUsernameInTenant(targetTenantId, uname) != null) {
+            throw new BizException(409, "该企业内用户名已存在: " + uname);
         }
         String role = normalizeRole(req.role(), actor);
         String mobile = normalizeMobile(req.mobile());
