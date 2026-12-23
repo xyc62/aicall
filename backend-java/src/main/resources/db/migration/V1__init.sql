@@ -127,7 +127,7 @@ CREATE TABLE bot_knowledge (
     title VARCHAR(128) NOT NULL,
     kb_type VARCHAR(16) NOT NULL DEFAULT '业务问题',
     tag VARCHAR(64) NOT NULL DEFAULT '',
-    high_priority TINYINT NOT NULL DEFAULT 0,
+    `high_priority` TINYINT NOT NULL DEFAULT 0,
     keys_text MEDIUMTEXT NOT NULL,
     ask_text MEDIUMTEXT NULL,
     answer_type VARCHAR(16) NOT NULL DEFAULT 'single',

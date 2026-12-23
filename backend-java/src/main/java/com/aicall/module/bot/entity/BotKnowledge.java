@@ -1,6 +1,7 @@
 package com.aicall.module.bot.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 
@@ -16,6 +17,7 @@ public class BotKnowledge {
     private String title;
     private String kbType;
     private String tag;
+    @TableField("`high_priority`")
     private Integer highPriority;
     private String keysText;
     private String askText;
