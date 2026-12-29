@@ -11,7 +11,7 @@ export const KEYWORD_CATEGORIES: ReadonlyArray<{ key: KeywordCategory; label: st
   { key: 'accept', label: '肯定' }
 ]
 
-export const KEYWORD_LIMITS = { minLength: 2, maxLength: 120, perCategory: 300 } as const
+export const KEYWORD_LIMITS = { minLength: 1, maxLength: 120, perCategory: 300 } as const
 
 const SYS_CATEGORY: Record<string, KeywordCategory> = {
   SYS_REFUSE: 'refuse',
@@ -77,7 +77,34 @@ function isImperativeBie(pos: number, text: string): boolean {
   return before === '' || IMPERATIVE_BIE_BEFORE.some(suffix => before.endsWith(suffix))
 }
 
+// A single character is a whole answer, never part of a longer word: "好" is what "好。" and "嗯，好" say, while
+// "你好", "银行" and "不好意思" only hold the character. So it is compared against each clause on its own
+const CLAUSE_SPLIT_RE = /([，,。！？!?、;；:：\s]+)/
+const LEADING_FILLER_RE = /^[嗯哦噢啊呃哎那]+/
+const TRAILING_MODAL_RE = /[呀啊吧嘛咯啦哈哦呢]+$/
+const REGEX_META = new Set([...'.^$*+?{}[]\\|()'])
+
+/** Whether one clause of `text` says exactly `char`, allowing a filler in front and a softening word behind. A
+ *  clause that ends in a question mark is a question ("好？", "对？") and never an answer. */
+export function matchSingleChar(char: string, text: string): boolean {
+  const parts = (text ?? '').split(CLAUSE_SPLIT_RE)
+  for (let i = 0; i < parts.length; i += 2) {
+    const clause = parts[i]
+    if (!clause) continue
+    const sep = i + 1 < parts.length ? parts[i + 1] : ''
+    if (sep.includes('?') || sep.includes('？')) continue
+    if (clause === char) return true
+    if (clause.length <= 1) continue
+    if (clause.replace(TRAILING_MODAL_RE, '') === char) return true
+    const withoutLead = clause.replace(LEADING_FILLER_RE, '')
+    if (withoutLead === char) return true
+    if (withoutLead.replace(TRAILING_MODAL_RE, '') === char) return true
+  }
+  return false
+}
+
 function findUpheld(word: string, text: string): boolean {
+  if (word.length === 1) return matchSingleChar(word, text)
   let pos = text.indexOf(word)
   while (pos >= 0) {
     if (!negated(pos, word, text)) return true
@@ -115,6 +142,10 @@ function longestMatch(patterns: string[], text: string): { pattern: string; span
 function matchAnswerPatterns(patterns: string[], text: string): string | null {
   for (const pat of patterns) {
     if (!pat) continue
+    if (pat.length === 1 && !REGEX_META.has(pat)) {
+      if (matchSingleChar(pat, text)) return pat
+      continue
+    }
     try {
       const re = new RegExp(pat, 'g')
       let m: RegExpExecArray | null
@@ -233,8 +264,9 @@ export function reviewLibrary(library: SystemKeywordLibrary): SystemKeywordNote[
     for (const a of library[first]) {
       for (const b of library[second]) {
         if (a === b) notes.push(note('duplicate', first, a, second, b))
-        else if (a.includes(b)) notes.push(note('contained', second, b, first, a))
-        else if (b.includes(a)) notes.push(note('contained', first, a, second, b))
+        // A single character only answers to a clause of its own, so it never competes inside a longer word
+        else if (b.length > 1 && a.includes(b)) notes.push(note('contained', second, b, first, a))
+        else if (a.length > 1 && b.includes(a)) notes.push(note('contained', first, a, second, b))
       }
     }
   }

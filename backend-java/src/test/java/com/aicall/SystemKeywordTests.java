@@ -148,9 +148,22 @@ class SystemKeywordTests {
             tooMany.add("拒绝词" + i);
         }
 
-        putLibrary(admin, Map.of("accept", List.of("好的", "好"))).andExpect(status().isUnprocessableEntity())
-                .andExpect(jsonPath("$.message").value(containsString("「好」")))
-                .andExpect(jsonPath("$.message").value(containsString("长度")));
+        // A single character is a whole word: the runtime matches it against a clause on its own ("好。" answers,
+        // "你好" does not), so it may be saved
+        JsonNode original = getLibrary(admin);
+        Map<String, Object> single = new LinkedHashMap<>();
+        single.put("enabled", original.path("enabled").asBoolean());
+        single.put("accept", List.of("好的", "好", "对"));
+        single.put("deny", words(original.path("deny")));
+        single.put("refuse", words(original.path("refuse")));
+        try {
+            JsonNode saved = data(putLibrary(admin, single));
+            assertThat(words(saved.path("accept"))).containsExactly("好的", "好", "对");
+        } finally {
+            assertThat(words(data(putLibrary(admin, original)).path("accept")))
+                    .isEqualTo(words(original.path("accept")));
+        }
+
         putLibrary(admin, Map.of("accept", List.of("可".repeat(DialogueKeywordService.MAX_WORD_LENGTH + 1))))
                 .andExpect(status().isUnprocessableEntity())
                 .andExpect(jsonPath("$.message").value(containsString("长度")));

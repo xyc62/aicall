@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app.dialogue_engine import DialogueEngine
+from app.dialogue_engine import DialogueEngine, _find_upheld, _match_answer_patterns
 from app.main import INTERNAL_TOKEN, create_app
 from test_anti_jump_engine import _sample_compiled_graph
 
@@ -165,7 +165,68 @@ async def test_node_words_on_a_yes_no_branch_obey_the_same_rule(text: str):
     })
     assert (await _route(text, None, graph))["matchedBy"] == "REPEAT"
     assert (await _route("可以的", None, graph))["toNodeId"] == AFFIRM
-    assert (await _route("是需要", None, graph))["toNodeId"] == AFFIRM
+    # "是" is a single character and therefore a whole clause: "是" answers, "是需要" is left to the other words
+    assert (await _route("是", None, graph))["toNodeId"] == AFFIRM
+
+
+SINGLE_POSITIVE = ["好", "好。", "嗯，好", "嗯好", "哦好", "那好吧", "好呀", "对。", "嗯对", "对，是我", "行", "行吧", "行，你说"]
+SINGLE_NEGATIVE = [
+    "你好", "你好。", "您好", "对不起", "银行", "重要", "主要", "好好想想", "好久不见", "好吗", "行吗", "对吗",
+    "好？", "对？", "不好", "不对", "不行", "不要",
+]
+# The same clause shapes for each single word the lists may hold
+SINGLE_CASES = [
+    *[(char, text) for char in "好对行要" for text in (char, f"{char}。", f"嗯，{char}", f"嗯{char}", f"哦{char}", f"那{char}吧", f"{char}呀")],
+    ("好", "好。"), ("好", "嗯，好"), ("好", "嗯好"), ("好", "哦好"), ("好", "那好吧"), ("好", "好呀"),
+    ("对", "对。"), ("对", "嗯对"), ("对", "对，是我"),
+    ("行", "行"), ("行", "行吧"), ("行", "行，你说"), ("行", "那行啊"),
+    ("要", "要"), ("要", "要吧"),
+]
+SINGLE_REJECTS = [(char, text) for char in "好对行要" for text in SINGLE_NEGATIVE + [f"{char}吗", f"不{char}", f"那{char}的"]]
+
+
+def _single_char_graph(char: str) -> dict:
+    """Only the affirmation's node word can move the call; nothing is inherited."""
+    return _graph({"肯定": {"patterns": [char]}, "否定": {"useSysKeys": False}, "拒绝": {"useSysKeys": False, "patterns": []}})
+
+
+def _single_char_library(char: str) -> dict:
+    """The affirmation as a shared word alone, with the node's own affirmation words removed."""
+    return {"dialogue": {"enabled": True, "accept": [char], "deny": [], "refuse": []}}
+
+
+@pytest.mark.parametrize("char, text", SINGLE_CASES)
+async def test_a_single_node_word_answers_to_a_whole_clause(char: str, text: str):
+    assert (await _route(text, None, _single_char_graph(char)))["toNodeId"] == AFFIRM
+
+
+@pytest.mark.parametrize("char, text", SINGLE_REJECTS)
+async def test_a_single_node_word_is_not_heard_inside_a_longer_word_or_a_question(char: str, text: str):
+    assert (await _route(text, None, _single_char_graph(char)))["matchedBy"] == "REPEAT"
+
+
+@pytest.mark.parametrize("char, text", SINGLE_CASES)
+async def test_a_single_shared_word_answers_to_a_whole_clause(char: str, text: str):
+    assert (await _route(text, _single_char_library(char), _graph({"肯定": {"patterns": []}})))["toNodeId"] == AFFIRM
+
+
+@pytest.mark.parametrize("char, text", SINGLE_REJECTS)
+async def test_a_single_shared_word_is_not_heard_inside_a_longer_word_or_a_question(char: str, text: str):
+    assert (await _route(text, _single_char_library(char), _graph({"肯定": {"patterns": []}})))["matchedBy"] == "REPEAT"
+
+
+@pytest.mark.parametrize("char", list("好对行要嗯"))
+def test_the_single_character_rule_holds_for_every_such_word(char: str):
+    # "嗯" alone is pure filler, which the engine drops before any branch is asked, so it is checked where the
+    # word is read
+    assert _find_upheld(char, char)
+    assert _find_upheld(char, f"嗯，{char}，你继续")
+    assert _match_answer_patterns([char], f"{char}吧") == char
+    for text in (f"你{char}", f"{char}吗", f"{char}？", f"不{char}", f"那{char}的"):
+        assert not _find_upheld(char, text), text
+        assert _match_answer_patterns([char], text) is None, text
+    # A lone character that is a regular-expression metacharacter is still a pattern
+    assert _match_answer_patterns(["."], "可以") == "."
 
 
 async def test_a_custom_branch_is_a_topic_and_matches_whatever_the_sentence_says():

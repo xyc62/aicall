@@ -111,8 +111,43 @@ def _is_imperative_bie(pos: int, text: str) -> bool:
     return before == "" or before.endswith(IMPERATIVE_BIE_BEFORE)
 
 
+# A single character is a whole answer, never part of a longer word: "好" is what "好。" and "嗯，好" say, while
+# "你好", "银行" and "不好意思" only hold the character. So it is compared against each clause on its own
+_CLAUSE_SPLIT_RE = re.compile(r"([，,。！？!?、;；:：\s]+)")
+_LEADING_FILLER_RE = re.compile(r"^[嗯哦噢啊呃哎那]+")
+_TRAILING_MODAL_RE = re.compile(r"[呀啊吧嘛咯啦哈哦呢]+$")
+_REGEX_META = set(".^$*+?{}[]\\|()")
+
+
+def _match_single_char(char: str, raw_text: str) -> bool:
+    """Whether one clause of `raw_text` says exactly `char`, allowing a filler in front and a softening word behind.
+    A clause that ends in a question mark is a question ("好？", "对？") and never an answer."""
+    parts = _CLAUSE_SPLIT_RE.split(raw_text or "")
+    for i in range(0, len(parts), 2):
+        clause = parts[i]
+        if not clause:
+            continue
+        sep = parts[i + 1] if i + 1 < len(parts) else ""
+        if "?" in sep or "？" in sep:
+            continue
+        if clause == char:
+            return True
+        if len(clause) <= 1:
+            continue
+        if _TRAILING_MODAL_RE.sub("", clause) == char:
+            return True
+        without_lead = _LEADING_FILLER_RE.sub("", clause)
+        if without_lead == char:
+            return True
+        if _TRAILING_MODAL_RE.sub("", without_lead) == char:
+            return True
+    return False
+
+
 def _find_upheld(word: str, text: str) -> bool:
     """Whether `word` occurs in `text` anywhere the sentence does not negate it."""
+    if len(word) == 1:
+        return _match_single_char(word, text)
     pos = text.find(word)
     while pos >= 0:
         if not _negated(pos, word, text):
@@ -127,6 +162,10 @@ def _match_answer_patterns(patterns: list[str], raw_text: str) -> str | None:
         return None
     for pat in patterns:
         if not pat:
+            continue
+        if len(pat) == 1 and pat not in _REGEX_META:
+            if _match_single_char(pat, raw_text):
+                return pat
             continue
         try:
             if any(not _negated(m.start(), m.group(0), raw_text) for m in re.finditer(pat, raw_text)):

@@ -404,7 +404,7 @@ const review = computed(() => {
             text: '',
             bold: w,
             tags: [c.key],
-            note: w.length < KEYWORD_LIMITS.minLength ? '不足 2 个字，单字词请在节点补充词中配置' : '超过 120 字',
+            note: `超过 ${KEYWORD_LIMITS.maxLength} 字`,
             actionLabel: '删除',
             action: () => removeWord(c.key, w)
           })

@@ -15,7 +15,8 @@ import java.util.regex.Pattern;
 public class DialogueKeywordService {
     public static final String SECTION = "dialogue";
     public static final List<String> CATEGORIES = List.of("accept", "deny", "refuse");
-    public static final int MIN_WORD_LENGTH = 2;
+    /** A single character is allowed: the runtime matches it against a whole clause, never inside a longer word. */
+    public static final int MIN_WORD_LENGTH = 1;
     public static final int MAX_WORD_LENGTH = 120;
     public static final int MAX_WORDS_PER_CATEGORY = 300;
 
@@ -99,9 +100,11 @@ public class DialogueKeywordService {
                     for (String b : readWords(library.get(second))) {
                         if (a.equals(b)) {
                             notes.add(note("duplicate", first, a, second, b));
-                        } else if (a.contains(b)) {
+                        } else if (b.length() > 1 && a.contains(b)) {
+                            // A single character only answers to a clause of its own, so it never competes inside
+                            // a longer word
                             notes.add(note("contained", second, b, first, a));
-                        } else if (b.contains(a)) {
+                        } else if (a.length() > 1 && b.contains(a)) {
                             notes.add(note("contained", first, a, second, b));
                         }
                     }
