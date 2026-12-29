@@ -75,6 +75,10 @@ public class DialService {
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
     private final Executor dialDispatchExecutor;
+    private final ExternalBlacklistService externalBlacklistService;
+
+    /** 通过第一遍校验、待查黑名单后写入的候选名单行 */
+    private record LeadCandidate(String phone, String name, String company) {}
 
     public DialService(
             DialTaskMapper taskMapper,
@@ -93,7 +97,8 @@ public class DialService {
             TenantService tenantService,
             JdbcTemplate jdbcTemplate,
             ObjectMapper objectMapper,
-            @Qualifier("dialDispatchExecutor") Executor dialDispatchExecutor
+            @Qualifier("dialDispatchExecutor") Executor dialDispatchExecutor,
+            ExternalBlacklistService externalBlacklistService
     ) {
         this.taskMapper = taskMapper;
         this.leadMapper = leadMapper;
@@ -112,6 +117,7 @@ public class DialService {
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
         this.dialDispatchExecutor = dialDispatchExecutor;
+        this.externalBlacklistService = externalBlacklistService;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -263,9 +269,12 @@ public class DialService {
         int imported = 0;
         int duplicateSkipped = 0;
         int blacklistBlocked = 0;
+        int externalBlacklistBlocked = 0;
         int invalidSkipped = 0;
         Set<String> seenInBatch = new HashSet<>();
 
+        // Pass 1: validate + dedupe, collecting the rows that may be written
+        List<LeadCandidate> candidates = new ArrayList<>();
         for (String line : lines) {
             String trimmed = line.trim();
             if (trimmed.isEmpty()) continue;
@@ -282,15 +291,37 @@ public class DialService {
             String name = cols.length >= 2 && !cols[1].trim().isEmpty() ? cols[1].trim() : ("客户" + phone.substring(Math.max(0, phone.length() - 4)));
             if (name.length() > 64) name = name.substring(0, 64);
             String company = cols.length >= 3 ? cols[2].trim() : "";
+            candidates.add(new LeadCandidate(phone, name, company));
+        }
 
-            boolean blacklisted = activeBlacklist.contains(phone);
+        // Pass 2: one batched lookup against the external (replica) blacklist, keyed by the original phone
+        List<String> candidatePhones = candidates.stream().map(LeadCandidate::phone).toList();
+        Map<String, ExternalBlacklistService.ExternalBlacklistHit> externalHits =
+                externalBlacklistService.findBlacklisted(candidatePhones);
+
+        // Pass 3: write. blacklistBlocked counts every blocked lead (local + external);
+        // externalBlacklistBlocked counts leads the external lookup blocked, including ones also in the local blacklist.
+        for (LeadCandidate c : candidates) {
+            boolean inLocal = activeBlacklist.contains(c.phone());
+            ExternalBlacklistService.ExternalBlacklistHit extHit = externalHits.get(c.phone());
+            boolean blacklisted = inLocal || extHit != null;
+
+            Map<String, Object> vars = new LinkedHashMap<>();
+            vars.put("company", c.company());
+            vars.put("name", c.name());
+            if (extHit != null) {
+                vars.put("blacklistSource", "external");
+                vars.put("blacklistSid", extHit.sid());
+                vars.put("blacklistType", extHit.type());
+            }
+
             DialLead lead = new DialLead();
             lead.setTenantId(user.tenantId());
             lead.setTaskId(taskId != null && taskId > 0 ? taskId : null);
             lead.setBatchNo(batch);
-            lead.setPhone(phone);
-            lead.setCustomerName(name);
-            lead.setVarsJson(toJson(Map.of("company", company, "name", name)));
+            lead.setPhone(c.phone());
+            lead.setCustomerName(c.name());
+            lead.setVarsJson(toJson(vars));
             lead.setStatus(blacklisted ? "blocked_blacklist" : "pending");
             lead.setRetryCount(0);
             lead.setLastCallUuid("");
@@ -299,18 +330,21 @@ public class DialService {
             leadMapper.insert(lead);
             if (blacklisted) blacklistBlocked++;
             else imported++;
+            if (extHit != null) externalBlacklistBlocked++;
         }
 
         if (taskId != null && taskId > 0) {
             recalcTaskTotal(taskId);
         }
         auditLogService.record(user.username(), "DIAL_LEAD_IMPORT", "dial_lead", batch,
-                "导入名单 " + imported + " 条（去重 " + duplicateSkipped + " / 黑名单拦截 " + blacklistBlocked + "）");
+                "导入名单 " + imported + " 条（去重 " + duplicateSkipped + " / 黑名单拦截 " + blacklistBlocked
+                        + "，其中从库黑名单命中 " + externalBlacklistBlocked + "）");
         return Map.of(
                 "batchNo", batch,
                 "imported", imported,
                 "duplicateSkipped", duplicateSkipped,
                 "blacklistBlocked", blacklistBlocked,
+                "externalBlacklistBlocked", externalBlacklistBlocked,
                 "invalidSkipped", invalidSkipped
         );
     }
@@ -620,6 +654,9 @@ public class DialService {
         if (loadActiveBlacklistSet(user.tenantId()).contains(phone)) {
             throw new BizException(422, "该号码命中通话黑名单，禁止发起外呼");
         }
+        if (externalBlacklistService.findBlacklisted(List.of(phone)).containsKey(phone)) {
+            throw new BizException(422, "该号码命中从库黑名单，禁止发起外呼");
+        }
         if (liveCallService.countActiveCallsForUser(user) >= 20) {
             throw new BizException(429, "当前活跃通话路数已达上限，请先挂断部分会话");
         }
@@ -844,6 +881,8 @@ public class DialService {
             }
 
             Set<String> blacklist = loadActiveBlacklistSet(fresh.getTenantId());
+            Map<String, ExternalBlacklistService.ExternalBlacklistHit> externalHits =
+                    externalBlacklistService.findBlacklisted(pending.stream().map(DialLead::getPhone).toList());
             BotScript script = scriptMapper.selectById(fresh.getScriptId());
             if (script == null) return;
             Map<String, Object> compiledScripts = botScriptService.buildAllCompiledScriptsForRuntime(fresh.getTenantId());
@@ -852,7 +891,7 @@ public class DialService {
 
             String lineDialMode = LiveCallService.normalizeDialMode(line == null ? null : line.getDialMode());
             for (DialLead lead : pending) {
-                if (blacklist.contains(lead.getPhone())) {
+                if (blacklist.contains(lead.getPhone()) || externalHits.containsKey(lead.getPhone())) {
                     LocalDateTime blockedAt = LocalDateTime.now();
                     int updated = jdbcTemplate.update(
                             "UPDATE dial_lead SET status = 'blocked_blacklist', updated_at = ? WHERE id = ? AND status = 'pending'",

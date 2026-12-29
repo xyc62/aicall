@@ -45,6 +45,15 @@ aicall:
     timeout-ms: 12000
   chitu:
     webhook-token: ${AICALL_CHITU_WEBHOOK_TOKEN:}
+  external-blacklist:
+    enabled: ${EXT_BLACKLIST_ENABLED:true}
+    url: ${EXT_BLACKLIST_DB_URL:jdbc:mysql://192.168.8.199:3306/firsttime?useUnicode=true&characterEncoding=utf8&zeroDateTimeBehavior=convertToNull&useSSL=true&serverTimezone=GMT%2B8&autoReconnect=true&rewriteBatchedStatements=true&allowPublicKeyRetrieval=true&nullCatalogMeansCurrent=true}
+    driver-class-name: ${EXT_BLACKLIST_DB_DRIVER:com.mysql.cj.jdbc.Driver}
+    username: ${EXT_BLACKLIST_DB_USER:firsttime}
+    password: ${EXT_BLACKLIST_DB_PASSWORD:}
+    batch-size: ${EXT_BLACKLIST_BATCH_SIZE:500}
+    connection-timeout-ms: ${EXT_BLACKLIST_CONN_TIMEOUT_MS:3000}
+    fail-open: ${EXT_BLACKLIST_FAIL_OPEN:true}
 
 logging:
   level:
