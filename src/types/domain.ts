@@ -349,6 +349,7 @@ export interface KnowledgeGroup {
 export interface KnowledgeItem {
   id: number
   groupId: number
+  groupName?: string
   title: string
   type: '业务问题' | '一般问题'
   tag: string
