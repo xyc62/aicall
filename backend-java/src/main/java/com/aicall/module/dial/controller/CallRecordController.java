@@ -30,11 +30,13 @@ public class CallRecordController {
             @RequestParam(defaultValue = "100") int limit,
             @RequestParam(required = false) Integer page,
             @RequestParam(required = false) Integer pageSize,
+            @RequestParam(required = false) String startTime,
+            @RequestParam(required = false) String endTime,
             HttpServletRequest req
     ) {
         int effectivePage = page == null ? 1 : Math.max(1, page);
         int effectiveSize = pageSize != null ? pageSize : limit;
-        return R.ok(recordService.listRecords(AuthContext.get(req), q, grade, direction, markedValid, effectivePage, effectiveSize));
+        return R.ok(recordService.listRecords(AuthContext.get(req), q, grade, direction, markedValid, effectivePage, effectiveSize, startTime, endTime));
     }
 
     @GetMapping("/calls/records/{callUuid}")
@@ -58,9 +60,11 @@ public class CallRecordController {
             @RequestParam(defaultValue = "") String grade,
             @RequestParam(defaultValue = "") String direction,
             @RequestParam(required = false) Boolean markedValid,
+            @RequestParam(required = false) String startTime,
+            @RequestParam(required = false) String endTime,
             HttpServletRequest req
     ) {
-        String csv = recordService.exportRecordsCsv(AuthContext.get(req), q, grade, direction, markedValid);
+        String csv = recordService.exportRecordsCsv(AuthContext.get(req), q, grade, direction, markedValid, startTime, endTime);
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"call-records.csv\"")
                 .header(HttpHeaders.CACHE_CONTROL, "no-store, no-cache, must-revalidate, max-age=0")
@@ -78,6 +82,21 @@ public class CallRecordController {
                 .header(HttpHeaders.CACHE_CONTROL, "no-store, no-cache, must-revalidate, max-age=0")
                 .header("X-Content-Type-Options", "nosniff")
                 .contentType(MediaType.parseMediaType(audio.contentType()))
+                .body(audio.bytes());
+    }
+
+    @GetMapping("/calls/records/{callUuid}/turns/{turnId}/audio")
+    public ResponseEntity<byte[]> streamTurnAudio(
+            @PathVariable String callUuid,
+            @PathVariable Long turnId,
+            HttpServletRequest req
+    ) {
+        CallRecordService.AudioPayload audio = recordService.getTurnAudioPayload(AuthContext.get(req), callUuid, turnId);
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"turn-" + turnId + ".wav\"")
+                .header(HttpHeaders.CACHE_CONTROL, "no-store, no-cache, must-revalidate, max-age=0")
+                .header("X-Content-Type-Options", "nosniff")
+                .contentType(MediaType.parseMediaType("audio/wav"))
                 .body(audio.bytes());
     }
 

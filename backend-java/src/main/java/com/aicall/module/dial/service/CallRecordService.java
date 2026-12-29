@@ -101,7 +101,7 @@ public class CallRecordService {
             Boolean markedValid,
             int limit
     ) {
-        return listRecords(user, q, grade, direction, markedValid, 1, limit);
+        return listRecords(user, q, grade, direction, markedValid, 1, limit, null, null);
     }
 
     public Map<String, Object> listRecords(
@@ -113,10 +113,27 @@ public class CallRecordService {
             int page,
             int pageSize
     ) {
+        return listRecords(user, q, grade, direction, markedValid, page, pageSize, null, null);
+    }
+
+    public Map<String, Object> listRecords(
+            AuthUser user,
+            String q,
+            String grade,
+            String direction,
+            Boolean markedValid,
+            int page,
+            int pageSize,
+            String startTime,
+            String endTime
+    ) {
         int safePage = Math.max(1, page);
         int safeSize = Math.max(1, Math.min(pageSize, 200));
         long offset = (long) (safePage - 1) * safeSize;
-        LambdaQueryWrapper<CallRecord> qw = buildFilterQuery(user, q, grade, direction, markedValid);
+        LocalDateTime start = parseDateTime(startTime, false);
+        LocalDateTime end = parseDateTime(endTime, true);
+        validateRange(start, end);
+        LambdaQueryWrapper<CallRecord> qw = buildFilterQuery(user, q, grade, direction, markedValid, start, end);
         qw.orderByDesc(CallRecord::getId).last("LIMIT " + safeSize + " OFFSET " + offset);
         List<CallRecord> rows = recordMapper.selectList(qw);
 
@@ -154,6 +171,14 @@ public class CallRecordService {
             params.add(like);
             params.add(like);
             params.add(like);
+        }
+        if (start != null) {
+            whereSql.append(" AND created_at >= ?");
+            params.add(start);
+        }
+        if (end != null) {
+            whereSql.append(" AND created_at <= ?");
+            params.add(end);
         }
         Map<String, Object> agg = jdbcTemplate.queryForMap(
                 "SELECT COUNT(*) AS total, "
@@ -210,6 +235,12 @@ public class CallRecordService {
             m.put("nodeId", t.getNodeId());
             m.put("nodeName", t.getNodeName());
             m.put("decisionTrace", parseJsonMap(t.getDecisionTraceJson()));
+            m.put("audioStartMs", t.getAudioStartMs());
+            m.put("audioEndMs", t.getAudioEndMs());
+            m.put("hasTurnAudio", Boolean.TRUE.equals(recView.get("hasAudio"))
+                    && t.getAudioStartMs() != null && t.getAudioEndMs() != null
+                    && t.getAudioEndMs() > t.getAudioStartMs()
+                    && isWavRecording(r.getAudioPath()));
             m.put("createdAt", t.getCreatedAt() != null ? t.getCreatedAt().format(DT_FMT) : "");
             return m;
         }).toList();
@@ -254,6 +285,170 @@ public class CallRecordService {
             }
             throw e;
         }
+    }
+
+    /**
+     * Whether {@code audioPath} names a local WAV recording whose timeline matches the turns' audio offsets. A remote
+     * (Chitu) recording is never one: its timeline is not the runtime's.
+     */
+    static boolean isWavRecording(String audioPath) {
+        if (audioPath == null || audioPath.isBlank()) return false;
+        String lower = audioPath.trim().toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) return false;
+        int query = lower.indexOf('?');
+        if (query >= 0) lower = lower.substring(0, query);
+        int fragment = lower.indexOf('#');
+        if (fragment >= 0) lower = lower.substring(0, fragment);
+        return lower.endsWith(".wav");
+    }
+
+    private static final int WAV_SLICE_NO_SPAN = 422;
+
+    /**
+     * Audio of a single turn of a call, cut out of the call's recording: the customer's channel or the AI's
+     * channel only, as a mono 16-bit PCM WAV.
+     */
+    public AudioPayload getTurnAudioPayload(AuthUser user, String callUuid, Long turnId) {
+        requireRecordAccess(user, callUuid);
+        CallTurn turn = turnMapper.selectById(turnId);
+        if (turn == null || !callUuid.equals(turn.getCallUuid())) {
+            throw new BizException(404, "通话轮次不存在");
+        }
+        Integer startMs = turn.getAudioStartMs();
+        Integer endMs = turn.getAudioEndMs();
+        if (startMs == null || endMs == null || endMs <= startMs) {
+            throw new BizException(WAV_SLICE_NO_SPAN, "该轮次暂无分段音频时间点");
+        }
+        AudioPayload full = getRecordingAudioPayload(user, callUuid);
+        if (!"wav".equals(full.extension())) {
+            throw new BizException(WAV_SLICE_NO_SPAN, "当前外部录音格式暂不支持单句切片，请使用顶部全程录音播放");
+        }
+        byte[] sliced = sliceWavChannel(full.bytes(), startMs, endMs, turn.getRole());
+        return new AudioPayload(sliced, "audio/wav", "wav");
+    }
+
+    /**
+     * Cuts {@code [startMs, endMs)} out of a PCM 16-bit WAV and returns it as a mono 16-bit PCM WAV holding one
+     * channel only: {@code customer} keeps channel 0 (the left one), {@code ai} / {@code agent} keep channel 1 (the
+     * right one). A mono recording is returned as it is, just cut to the span.
+     *
+     * @throws BizException 422 when the file is not a PCM 16-bit WAV or the span holds no audio
+     */
+    public static byte[] sliceWavChannel(byte[] wavBytes, int startMs, int endMs, String role) {
+        String badFormat = "录音文件不是可切片的 16 位 PCM WAV";
+        if (wavBytes == null || wavBytes.length < 12
+                || !ascii(wavBytes, 0, "RIFF") || !ascii(wavBytes, 8, "WAVE")) {
+            throw new BizException(WAV_SLICE_NO_SPAN, badFormat);
+        }
+        int channels = 0;
+        int sampleRate = 0;
+        int bitsPerSample = 0;
+        int dataOffset = -1;
+        int dataLength = 0;
+        int pos = 12;
+        while (pos + 8 <= wavBytes.length) {
+            // Unsigned: a size with the top bit set is a corrupt header, not a negative length
+            long chunkSize = le32(wavBytes, pos + 4) & 0xFFFFFFFFL;
+            int body = pos + 8;
+            if (chunkSize > wavBytes.length - body) {
+                // A truncated final chunk is still usable up to the end of the file
+                chunkSize = wavBytes.length - body;
+            }
+            int chunkLen = (int) chunkSize;
+            if (ascii(wavBytes, pos, "fmt ")) {
+                if (chunkLen < 16) throw new BizException(WAV_SLICE_NO_SPAN, badFormat);
+                int formatTag = le16(wavBytes, body);
+                // 1 = PCM; 0xFFFE = extensible, whose sub format GUID for PCM ends with 0x0001 at offset 24
+                boolean pcm = formatTag == 1 || (formatTag == 0xFFFE && chunkLen >= 40 && le16(wavBytes, body + 24) == 1);
+                if (!pcm) throw new BizException(WAV_SLICE_NO_SPAN, badFormat);
+                channels = le16(wavBytes, body + 2);
+                sampleRate = le32(wavBytes, body + 4);
+                bitsPerSample = le16(wavBytes, body + 14);
+            } else if (ascii(wavBytes, pos, "data")) {
+                dataOffset = body;
+                dataLength = chunkLen;
+                break;
+            }
+            long nextPos = (long) body + chunkSize + (chunkSize & 1L);
+            if (nextPos > wavBytes.length) break;
+            pos = (int) nextPos;
+        }
+        if (dataOffset < 0 || channels < 1 || channels > 2 || sampleRate <= 0 || bitsPerSample != 16) {
+            throw new BizException(WAV_SLICE_NO_SPAN, badFormat);
+        }
+        int bytesPerFrame = channels * 2;
+        long totalFrames = (long) dataLength / bytesPerFrame;
+        long startFrame = Math.max(0L, startMs) * sampleRate / 1000L;
+        long endFrame = (Math.max((long) startMs, (long) endMs) * sampleRate + 999L) / 1000L;
+        startFrame = Math.min(startFrame, totalFrames);
+        endFrame = Math.min(endFrame, totalFrames);
+        if (startFrame >= endFrame) {
+            throw new BizException(WAV_SLICE_NO_SPAN, "该轮次暂无分段音频时间点");
+        }
+        int outChannels = 1;
+        int channelIndex = 0;
+        if (channels == 2 && ("ai".equalsIgnoreCase(role) || "agent".equalsIgnoreCase(role))) {
+            channelIndex = 1;
+        }
+
+        int outFrames = (int) (endFrame - startFrame);
+        int outBytes = outFrames * 2;
+        byte[] out = new byte[44 + outBytes];
+        putAscii(out, 0, "RIFF");
+        putLe32(out, 4, 36 + outBytes);
+        putAscii(out, 8, "WAVE");
+        putAscii(out, 12, "fmt ");
+        putLe32(out, 16, 16);
+        putLe16(out, 20, 1);
+        putLe16(out, 22, outChannels);
+        putLe32(out, 24, sampleRate);
+        putLe32(out, 28, sampleRate * 2);
+        putLe16(out, 32, 2);
+        putLe16(out, 34, 16);
+        putAscii(out, 36, "data");
+        putLe32(out, 40, outBytes);
+        int src = dataOffset + (int) startFrame * bytesPerFrame + channelIndex * 2;
+        int dst = 44;
+        for (int i = 0; i < outFrames; i++, src += bytesPerFrame, dst += 2) {
+            out[dst] = wavBytes[src];
+            out[dst + 1] = wavBytes[src + 1];
+        }
+        return out;
+    }
+
+    private static boolean ascii(byte[] b, int offset, String expected) {
+        if (offset + expected.length() > b.length) return false;
+        for (int i = 0; i < expected.length(); i++) {
+            if (b[offset + i] != expected.charAt(i)) return false;
+        }
+        return true;
+    }
+
+    private static void putAscii(byte[] b, int offset, String value) {
+        for (int i = 0; i < value.length(); i++) {
+            b[offset + i] = (byte) value.charAt(i);
+        }
+    }
+
+    private static int le16(byte[] b, int offset) {
+        return (b[offset] & 0xFF) | ((b[offset + 1] & 0xFF) << 8);
+    }
+
+    private static int le32(byte[] b, int offset) {
+        return (b[offset] & 0xFF) | ((b[offset + 1] & 0xFF) << 8) | ((b[offset + 2] & 0xFF) << 16)
+                | ((b[offset + 3] & 0xFF) << 24);
+    }
+
+    private static void putLe16(byte[] b, int offset, int value) {
+        b[offset] = (byte) value;
+        b[offset + 1] = (byte) (value >>> 8);
+    }
+
+    private static void putLe32(byte[] b, int offset, int value) {
+        b[offset] = (byte) value;
+        b[offset + 1] = (byte) (value >>> 8);
+        b[offset + 2] = (byte) (value >>> 16);
+        b[offset + 3] = (byte) (value >>> 24);
     }
 
     private AudioPayload fetchRemoteRecording(String audioUrl) {
@@ -356,7 +551,16 @@ public class CallRecordService {
     }
 
     public String exportRecordsCsv(AuthUser user, String q, String grade, String direction, Boolean markedValid) {
-        LambdaQueryWrapper<CallRecord> qw = buildFilterQuery(user, q, grade, direction, markedValid);
+        return exportRecordsCsv(user, q, grade, direction, markedValid, null, null);
+    }
+
+    public String exportRecordsCsv(
+            AuthUser user, String q, String grade, String direction, Boolean markedValid, String startTime, String endTime
+    ) {
+        LocalDateTime start = parseDateTime(startTime, false);
+        LocalDateTime end = parseDateTime(endTime, true);
+        validateRange(start, end);
+        LambdaQueryWrapper<CallRecord> qw = buildFilterQuery(user, q, grade, direction, markedValid, start, end);
         qw.orderByDesc(CallRecord::getId).last("LIMIT 1000");
         List<CallRecord> rows = recordMapper.selectList(qw);
         Map<Long, String> scriptNames = loadScriptNames(user.tenantId());
@@ -535,8 +739,45 @@ public class CallRecordService {
         return out;
     }
 
+    private static final DateTimeFormatter ISO_T_FMT = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss").withResolverStyle(java.time.format.ResolverStyle.STRICT);
+    private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("uuuu-MM-dd").withResolverStyle(java.time.format.ResolverStyle.STRICT);
+
+    /**
+     * Parses a time filter. A bare date becomes the start of that day, or the last second of it when endOfDay is set.
+     */
+    static LocalDateTime parseDateTime(String raw, boolean endOfDay) {
+        if (raw == null || raw.isBlank()) return null;
+        String s = raw.trim();
+        String invalidMsg = "时间筛选格式无效，请使用 yyyy-MM-dd 或 yyyy-MM-dd HH:mm:ss";
+        try {
+            if (s.length() == 10) {
+                LocalDate d = LocalDate.parse(s, DATE_FMT);
+                return endOfDay ? d.atTime(23, 59, 59) : d.atStartOfDay();
+            }
+            if (s.length() == 19) {
+                return LocalDateTime.parse(s, s.charAt(10) == 'T' ? ISO_T_FMT : DT_FMT);
+            }
+        } catch (java.time.DateTimeException e) {
+            throw new BizException(422, invalidMsg);
+        }
+        throw new BizException(422, invalidMsg);
+    }
+
+    private static void validateRange(LocalDateTime start, LocalDateTime end) {
+        if (start != null && end != null && start.isAfter(end)) {
+            throw new BizException(422, "开始时间不能晚于结束时间");
+        }
+    }
+
     private LambdaQueryWrapper<CallRecord> buildFilterQuery(
             AuthUser user, String q, String grade, String direction, Boolean markedValid
+    ) {
+        return buildFilterQuery(user, q, grade, direction, markedValid, null, null);
+    }
+
+    private LambdaQueryWrapper<CallRecord> buildFilterQuery(
+            AuthUser user, String q, String grade, String direction, Boolean markedValid,
+            LocalDateTime start, LocalDateTime end
     ) {
         LambdaQueryWrapper<CallRecord> qw = new LambdaQueryWrapper<CallRecord>()
                 .eq(CallRecord::getTenantId, user.tenantId());
@@ -559,6 +800,12 @@ public class CallRecordService {
                     .or().like(CallRecord::getCallUuid, t)
                     .or().like(CallRecord::getExternalCallId, t)
                     .or().like(CallRecord::getRemark, t));
+        }
+        if (start != null) {
+            qw.ge(CallRecord::getCreatedAt, start);
+        }
+        if (end != null) {
+            qw.le(CallRecord::getCreatedAt, end);
         }
         return qw;
     }

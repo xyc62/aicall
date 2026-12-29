@@ -92,26 +92,49 @@ class CallAudioRecorder:
         self._finalized = False
         self._lock = threading.Lock()
 
-    def append_mono_turn(self, channel: str, pcm_bytes: bytes) -> None:
-        """Interleave a complete mono s16le turn into stereo with a 180ms pause between discrete turns."""
+    def current_ms(self) -> int:
+        """Recording length so far in whole milliseconds (4 bytes per stereo frame: 2ch x 16-bit)."""
+        with self._lock:
+            return int((len(self._frames) // 4) * 1000 // PCM_RATE)
+
+    def append_mono_turn(self, channel: str, pcm_bytes: bytes) -> tuple[int, int] | None:
+        """Interleave a complete mono s16le turn into stereo with a 180ms pause between discrete turns.
+
+        Returns ``(start_ms, end_ms)`` of the turn's own audio inside the recording (the trailing pause is
+        excluded), or ``None`` when nothing was written.
+        """
         if not pcm_bytes:
-            return
+            return None
         pause = np.zeros((int(PCM_RATE * 0.18), 2), dtype="<i2").tobytes()
         with self._lock:
             if self._finalized:
-                return
+                return None
+            start_ms = (len(self._frames) // 4) * 1000 // PCM_RATE
             self._append_mono_locked(channel, pcm_bytes)
+            end_ms = (len(self._frames) // 4) * 1000 // PCM_RATE
+            if end_ms <= start_ms:
+                # Nothing was actually written (e.g. a 1-byte input = half a sample): skip the pause too.
+                return None
             if len(self._frames) + len(pause) <= MAX_RECORDING_BYTES:
                 self._frames.extend(pause)
+        return (start_ms, end_ms)
 
-    def append_mono_stream(self, channel: str, pcm_bytes: bytes) -> None:
-        """Append continuous real-time mono s16le audio frames to stereo track WITHOUT injecting per-frame silence."""
+    def append_mono_stream(self, channel: str, pcm_bytes: bytes) -> tuple[int, int] | None:
+        """Append continuous real-time mono s16le audio frames to stereo track WITHOUT injecting per-frame silence.
+
+        Returns ``(start_ms, end_ms)`` of the appended audio inside the recording, or ``None`` when nothing was written.
+        """
         if not pcm_bytes:
-            return
+            return None
         with self._lock:
             if self._finalized:
-                return
+                return None
+            start_ms = (len(self._frames) // 4) * 1000 // PCM_RATE
             self._append_mono_locked(channel, pcm_bytes)
+            end_ms = (len(self._frames) // 4) * 1000 // PCM_RATE
+            if end_ms <= start_ms:
+                return None
+            return (start_ms, end_ms)
 
     def _append_mono_locked(self, channel: str, pcm_bytes: bytes) -> None:
         usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
@@ -803,10 +826,13 @@ async def handle_ws_media_connection(
     vad_silence_ms = float(asr_cfg.get("vadSilenceMs") or 650)
     echo_suppression_enabled = bool(asr_cfg.get("echoSuppressionEnabled", True))
     escape_loud_factor = float(asr_cfg.get("escapeLoudFactor") or ESCAPE_LOUD_FACTOR)
-    vad_preroll: deque[bytes] = deque(maxlen=12)  # 240ms pre-roll ring buffer
+    vad_preroll: deque[tuple[bytes, tuple[int, int] | None]] = deque(maxlen=12)  # 240ms pre-roll ring buffer (pcm, span in the recording)
+    # Span of the customer utterance being collected, as offsets in the call recording
+    utterance_start_ms: int | None = None
+    utterance_end_ms: int | None = None
 
     # Half-duplex echo suppression + strong-level barge-in escape state
-    esc_replay: deque[bytes] = deque()
+    esc_replay: deque[tuple[bytes, tuple[int, int] | None]] = deque()
     esc_replay_bytes = 0
     esc_loud_ms = 0.0
     esc_quiet_ms = 0.0
@@ -818,7 +844,7 @@ async def handle_ws_media_connection(
 
     playback_state = {"start": 0.0, "dur": 0.0}
     tx_state: dict[str, Any] = {"gen": 0, "pace_event": asyncio.Event(), "play_until": 0.0}
-    utterance_queue: asyncio.Queue[tuple[bytes, bool, int, bool, int | None, str]] = asyncio.Queue(maxsize=4)
+    utterance_queue: asyncio.Queue[tuple[bytes, bool, int, bool, int | None, str, tuple[int, int] | None]] = asyncio.Queue(maxsize=4)
     stop_event = asyncio.Event()
     worker_task: asyncio.Task | None = None
     tx_task: asyncio.Task | None = None
@@ -881,7 +907,31 @@ async def handle_ws_media_connection(
     def _predates_line(started_at: float) -> bool:
         return started_at > 0.0 and playback_state["start"] > 0.0 and started_at < playback_state["start"]
 
-    def _enqueue_utterance(pcm_data: bytes, ai_speaking: bool, playback_pct: int, started_at: float) -> None:
+    def _first_span(frames: deque[tuple[bytes, tuple[int, int] | None]], fallback: tuple[int, int] | None) -> tuple[int, int] | None:
+        """Span of the first frame that made it into the recording among buffered head frames, else the current one."""
+        for _pcm, span in frames:
+            if span:
+                return span
+        return fallback
+
+    def _track_frame_span(frame_span: tuple[int, int] | None) -> None:
+        """The current frame's audio was added to the utterance being collected: grow the utterance's span."""
+        nonlocal utterance_start_ms, utterance_end_ms
+        if frame_span is None:
+            return
+        if utterance_start_ms is None:
+            utterance_start_ms = frame_span[0]
+        utterance_end_ms = frame_span[1]
+
+    def _enqueue_utterance(
+        pcm_data: bytes,
+        ai_speaking: bool,
+        playback_pct: int,
+        started_at: float,
+        u_start_ms: int | None,
+        u_end_ms: int | None,
+    ) -> None:
+        nonlocal utterance_start_ms, utterance_end_ms
         if utterance_queue.full():
             with contextlib.suppress(asyncio.QueueEmpty):
                 utterance_queue.get_nowait()
@@ -889,8 +939,11 @@ async def handle_ws_media_connection(
         turn_epoch = epoch_fn(call_uuid) if callable(epoch_fn) else None
         utt_id = f"ws-{uuid.uuid4().hex[:12]}"
         pre_line = _predates_line(started_at)
+        span = _span_of(u_start_ms, u_end_ms)
         with contextlib.suppress(asyncio.QueueFull):
-            utterance_queue.put_nowait((pcm_data, ai_speaking, playback_pct, pre_line, turn_epoch, utt_id))
+            utterance_queue.put_nowait((pcm_data, ai_speaking, playback_pct, pre_line, turn_epoch, utt_id, span))
+        utterance_start_ms = None
+        utterance_end_ms = None
 
     async def _start_tx_audio(pcm_bytes: bytes) -> None:
         nonlocal tx_task
@@ -913,7 +966,7 @@ async def handle_ws_media_connection(
         nonlocal call_ended_by_ai
         while not stop_event.is_set():
             try:
-                utterance_pcm, ai_speaking, playback_pct, pre_line, turn_epoch, utterance_id = await asyncio.wait_for(
+                utterance_pcm, ai_speaking, playback_pct, pre_line, turn_epoch, utterance_id, u_span = await asyncio.wait_for(
                     utterance_queue.get(), timeout=0.5
                 )
             except asyncio.TimeoutError:
@@ -936,6 +989,8 @@ async def handle_ws_media_connection(
                     playback_progress_pct=playback_pct,
                     client_epoch=turn_epoch,
                     utterance_id=utterance_id,
+                    audio_start_ms=u_span[0] if u_span else None,
+                    audio_end_ms=u_span[1] if u_span else None,
                 )
                 if res.get("mutedByHandover") or stop_event.is_set():
                     continue
@@ -1163,7 +1218,7 @@ async def handle_ws_media_connection(
                 _, prev_rx_b = rx_ledger.get(call_uuid, (0.0, 0))
                 rx_ledger[call_uuid] = (time.monotonic(), prev_rx_b + len(customer_pcm))
 
-                call_executor.append_uplink_pcm(call_uuid, customer_pcm)
+                frame_span = call_executor.append_uplink_pcm(call_uuid, customer_pcm)
                 rms = pcm16_rms(customer_pcm)
                 frame_dur_ms = len(customer_pcm) / 16.0  # 8kHz * 2 bytes/sample = 16 bytes/ms
 
@@ -1191,7 +1246,11 @@ async def handle_ws_media_connection(
                                         speech_active = True
                                         onset_ai_speaking, onset_playback_pct = _current_playback_status()
                                         onset_started_at = now_m
-                                        for head in esc_replay:
+                                        head_span = _first_span(esc_replay, frame_span)
+                                        if head_span:
+                                            utterance_start_ms = head_span[0]
+                                            utterance_end_ms = head_span[1]
+                                        for head, _span in esc_replay:
                                             asr_buf.extend(head[: max(0, max_asr_bytes - len(asr_buf))])
                                         esc_replay.clear()
                                         esc_replay_bytes = 0
@@ -1203,10 +1262,10 @@ async def handle_ws_media_connection(
 
                         if now_m >= escape_state["until"]:
                             # Still suppressed by echo window: keep rolling 400ms head buffer and skip VAD
-                            esc_replay.append(customer_pcm)
+                            esc_replay.append((customer_pcm, frame_span))
                             esc_replay_bytes += len(customer_pcm)
                             while esc_replay_bytes > ESCAPE_REPLAY_BYTES and esc_replay:
-                                old = esc_replay.popleft()
+                                old, _span = esc_replay.popleft()
                                 esc_replay_bytes -= len(old)
                             continue
 
@@ -1216,28 +1275,36 @@ async def handle_ws_media_connection(
                         onset_ai_speaking, onset_playback_pct = _current_playback_status()
                         onset_started_at = time.monotonic()
                         if vad_preroll:
-                            for pre in vad_preroll:
+                            head_span = _first_span(vad_preroll, frame_span)
+                            if head_span:
+                                utterance_start_ms = head_span[0]
+                                utterance_end_ms = head_span[1]
+                            for pre, _span in vad_preroll:
                                 asr_buf.extend(pre[: max(0, max_asr_bytes - len(asr_buf))])
                             vad_preroll.clear()
                     silence_ms = 0.0
                     asr_buf.extend(customer_pcm[: max(0, max_asr_bytes - len(asr_buf))])
+                    _track_frame_span(frame_span)
                     if len(asr_buf) >= max_asr_bytes:
-                        _enqueue_utterance(bytes(asr_buf), onset_ai_speaking, onset_playback_pct, onset_started_at)
+                        _enqueue_utterance(bytes(asr_buf), onset_ai_speaking, onset_playback_pct, onset_started_at,
+                                            utterance_start_ms, utterance_end_ms)
                         asr_buf.clear()
                         speech_active = False
                         silence_ms = 0.0
                         onset_started_at = 0.0
                 elif speech_active:
                     asr_buf.extend(customer_pcm[: max(0, max_asr_bytes - len(asr_buf))])
+                    _track_frame_span(frame_span)
                     silence_ms += frame_dur_ms
                     if silence_ms >= vad_silence_ms or len(asr_buf) >= max_asr_bytes:
-                        _enqueue_utterance(bytes(asr_buf), onset_ai_speaking, onset_playback_pct, onset_started_at)
+                        _enqueue_utterance(bytes(asr_buf), onset_ai_speaking, onset_playback_pct, onset_started_at,
+                                            utterance_start_ms, utterance_end_ms)
                         asr_buf.clear()
                         speech_active = False
                         silence_ms = 0.0
                         onset_started_at = 0.0
                 else:
-                    vad_preroll.append(customer_pcm)
+                    vad_preroll.append((customer_pcm, frame_span))
         finally:
             if not opening_task.done():
                 opening_task.cancel()

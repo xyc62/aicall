@@ -18,6 +18,9 @@ public class CallTurn {
     private Long nodeId;
     private String nodeName;
     private String decisionTraceJson;
+    /** Offset of this turn's audio in the call recording, in milliseconds from the start of the file. */
+    private Integer audioStartMs;
+    private Integer audioEndMs;
     private LocalDateTime createdAt;
 
     public Long getId() { return id; }
@@ -38,6 +41,10 @@ public class CallTurn {
     public void setNodeName(String nodeName) { this.nodeName = nodeName; }
     public String getDecisionTraceJson() { return decisionTraceJson; }
     public void setDecisionTraceJson(String decisionTraceJson) { this.decisionTraceJson = decisionTraceJson; }
+    public Integer getAudioStartMs() { return audioStartMs; }
+    public void setAudioStartMs(Integer audioStartMs) { this.audioStartMs = audioStartMs; }
+    public Integer getAudioEndMs() { return audioEndMs; }
+    public void setAudioEndMs(Integer audioEndMs) { this.audioEndMs = audioEndMs; }
     public LocalDateTime getCreatedAt() { return createdAt; }
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }
 }

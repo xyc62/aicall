@@ -184,4 +184,136 @@ class CrmInboundAndRecordsApiTests {
                 .andExpect(jsonPath("$.data.trend.length()").value(7))
                 .andExpect(jsonPath("$.data.intentStats.length()").value(5));
     }
+
+    @Test
+    void callRecordsTimeRangeFiltersListSummaryAndExport() throws Exception {
+        Cookie adminCookie = loginAs("admin", "admin123456");
+        JsonNode all = objectMapper.readTree(mockMvc.perform(get("/api/v1/calls/records").cookie(adminCookie))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data");
+        long allTotal = all.path("total").asLong();
+
+        // Wide range covering everything matches the unfiltered list and KPI
+        JsonNode wide = objectMapper.readTree(mockMvc.perform(get("/api/v1/calls/records")
+                        .param("startTime", "2000-01-01 00:00:00")
+                        .param("endTime", "2099-12-31 23:59:59")
+                        .cookie(adminCookie))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value((int) allTotal))
+                .andExpect(jsonPath("$.data.summary.total").value((int) allTotal))
+                .andReturn().getResponse().getContentAsString()).path("data");
+        assertThat(wide.path("summary").path("total").asLong()).isEqualTo(wide.path("total").asLong());
+
+        if (allTotal > 0) {
+            // Pin a 1-second window around one real record: list and summary KPI must agree, rows must fall inside
+            String createdAt = all.path("records").get(0).path("createdAt").asText();
+            assertThat(createdAt).isNotEmpty();
+            java.time.LocalDateTime t = java.time.LocalDateTime.parse(createdAt.replace(' ', 'T'));
+            String start = t.minusSeconds(1).format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+            String end = t.plusSeconds(1).format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+            int inWindow = 0;
+            for (JsonNode r : all.path("records")) {
+                String c = r.path("createdAt").asText();
+                if (!c.isEmpty() && c.compareTo(start) >= 0 && c.compareTo(end) <= 0) inWindow++;
+            }
+
+            JsonNode win = objectMapper.readTree(mockMvc.perform(get("/api/v1/calls/records")
+                            .param("startTime", start)
+                            .param("endTime", end)
+                            .cookie(adminCookie))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString()).path("data");
+            assertThat(win.path("total").asLong()).isGreaterThanOrEqualTo(inWindow).isLessThanOrEqualTo(allTotal);
+            for (JsonNode r : win.path("records")) {
+                String c = r.path("createdAt").asText();
+                assertThat(c).isGreaterThanOrEqualTo(start).isLessThanOrEqualTo(end);
+            }
+            assertThat(win.path("summary").path("total").asLong()).isEqualTo(win.path("total").asLong());
+
+            // A closed window past the latest record returns zero rows and zeroed KPIs
+            java.time.LocalDateTime dayAfter = t.toLocalDate().plusDays(1).atStartOfDay();
+            String dayStart = dayAfter.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+            mockMvc.perform(get("/api/v1/calls/records")
+                            .param("startTime", dayStart)
+                            .param("endTime", dayStart.substring(0, 10) + " 23:59:59")
+                            .cookie(adminCookie))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.total").value(0))
+                    .andExpect(jsonPath("$.data.records").isEmpty())
+                    .andExpect(jsonPath("$.data.summary.total").value(0))
+                    .andExpect(jsonPath("$.data.summary.connected").value(0))
+                    .andExpect(jsonPath("$.data.summary.intentAB").value(0))
+                    .andExpect(jsonPath("$.data.summary.validCount").value(0));
+
+            // Date-only range: every exported row is on that day, and the T separator is accepted on the list
+            String day = createdAt.substring(0, 10);
+            JsonNode byDay = objectMapper.readTree(mockMvc.perform(get("/api/v1/calls/records")
+                            .param("startTime", day)
+                            .param("endTime", day)
+                            .cookie(adminCookie))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString()).path("data");
+            for (JsonNode r : byDay.path("records")) {
+                assertThat(r.path("createdAt").asText()).startsWith(day);
+            }
+            assertThat(byDay.path("summary").path("total").asLong()).isEqualTo(byDay.path("total").asLong());
+            assertThat(byDay.path("total").asLong()).isPositive();
+            mockMvc.perform(get("/api/v1/calls/records")
+                            .param("startTime", day + "T00:00:00")
+                            .param("endTime", day + "T23:59:59")
+                            .cookie(adminCookie))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.total").value((int) byDay.path("total").asLong()));
+
+            // CSV export honours the same range
+            String csv = mockMvc.perform(get("/api/v1/calls/records/export")
+                            .param("startTime", day)
+                            .param("endTime", day)
+                            .cookie(adminCookie))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(csv).contains("通话UUID");
+            assertThat(csv.split("\n", -1).length - 2).isLessThanOrEqualTo((int) byDay.path("total").asLong());
+            assertThat(csv).doesNotContain("2099-");
+        }
+
+        // Future range: nothing on the list nor in the export
+        mockMvc.perform(get("/api/v1/calls/records")
+                        .param("startTime", "2098-01-01 00:00:00")
+                        .param("endTime", "2099-12-31 23:59:59")
+                        .cookie(adminCookie))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(0))
+                .andExpect(jsonPath("$.data.summary.total").value(0));
+        String emptyCsv = mockMvc.perform(get("/api/v1/calls/records/export")
+                        .param("startTime", "2098-01-01")
+                        .param("endTime", "2099-12-31")
+                        .cookie(adminCookie))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(emptyCsv).doesNotContain("2098-").doesNotContain("2099-");
+
+        // start > end, and malformed values, are rejected with 422
+        mockMvc.perform(get("/api/v1/calls/records")
+                        .param("startTime", "2099-12-31 23:59:59")
+                        .param("endTime", "2098-01-01 00:00:00")
+                        .cookie(adminCookie))
+                .andExpect(status().isUnprocessableEntity());
+        mockMvc.perform(get("/api/v1/calls/records")
+                        .param("startTime", "2099-12-31")
+                        .param("endTime", "2098-01-01")
+                        .cookie(adminCookie))
+                .andExpect(status().isUnprocessableEntity());
+        mockMvc.perform(get("/api/v1/calls/records/export")
+                        .param("startTime", "2099-12-31 00:00:00")
+                        .param("endTime", "2098-01-01 00:00:00")
+                        .cookie(adminCookie))
+                .andExpect(status().isUnprocessableEntity());
+        mockMvc.perform(get("/api/v1/calls/records").param("startTime", "2026-13-45").cookie(adminCookie))
+                .andExpect(status().isUnprocessableEntity());
+        mockMvc.perform(get("/api/v1/calls/records").param("endTime", "not-a-date").cookie(adminCookie))
+                .andExpect(status().isUnprocessableEntity());
+        mockMvc.perform(get("/api/v1/calls/records/export").param("startTime", "abc").cookie(adminCookie))
+                .andExpect(status().isUnprocessableEntity());
+    }
 }

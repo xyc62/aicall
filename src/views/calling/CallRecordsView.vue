@@ -47,7 +47,56 @@
           <el-option value="inbound" label="呼入接待" />
         </el-select>
         <el-checkbox v-model="filters.markedValid" @change="onFilterChange">仅有效客户</el-checkbox>
+
+        <el-date-picker
+          v-if="!appStore.isMobile"
+          v-model="filters.timeRange"
+          class="time-range-pick"
+          type="datetimerange"
+          value-format="YYYY-MM-DD HH:mm:ss"
+          :default-time="defaultTimeRange"
+          range-separator="至"
+          start-placeholder="开始时间"
+          end-placeholder="结束时间"
+          :shortcuts="timeShortcuts"
+          clearable
+          @change="onFilterChange"
+        />
+        <template v-else>
+          <div class="time-chips">
+            <button
+              v-for="p in mobilePresets"
+              :key="p.key"
+              type="button"
+              class="time-chip"
+              :class="{ 'is-active': preset === p.key }"
+              @click="applyPreset(p.key)"
+            >
+              {{ p.label }}
+            </button>
+          </div>
+          <el-date-picker
+            v-model="filters.startTime"
+            class="time-single-pick"
+            type="datetime"
+            value-format="YYYY-MM-DD HH:mm:ss"
+            placeholder="开始时间"
+            clearable
+            @change="onManualTimeChange"
+          />
+          <el-date-picker
+            v-model="filters.endTime"
+            class="time-single-pick"
+            type="datetime"
+            value-format="YYYY-MM-DD HH:mm:ss"
+            placeholder="结束时间"
+            clearable
+            @change="onManualTimeChange"
+          />
+        </template>
+
         <el-button class="mob-touch" @click="onFilterChange">查询</el-button>
+        <el-button class="mob-touch" @click="resetFilters">重置</el-button>
       </div>
 
       <el-table v-if="!appStore.isMobile" :data="records" stripe style="width: 100%" empty-text="暂无通话记录，可在「正在呼叫」发起外呼后回看">
@@ -176,7 +225,7 @@
             <span>双轨全程通话录音（左声道客户 · 右声道 AI/坐席）</span>
             <a :href="detailAudioUrl" :download="`${detailRecord.callUuid}.wav`" class="wav-dl">下载 WAV</a>
           </div>
-          <audio :key="detailAudioUrl" :src="detailAudioUrl" controls preload="metadata" class="wav-audio" />
+          <audio :key="detailAudioUrl" ref="fullAudioRef" :src="detailAudioUrl" controls preload="metadata" class="wav-audio" @play="stopTurnAudio" />
         </div>
 
         <div v-if="detailRecord.remark" class="remark-box">坐席备注：{{ detailRecord.remark }}</div>
@@ -215,13 +264,39 @@
         </div>
 
         <div class="transcript-list">
-          <div v-for="t in filteredDetailTurns" :key="t.id" class="turn-wrap" :class="t.role === 'customer' ? 'left' : 'right'">
+          <div
+            v-for="t in filteredDetailTurns"
+            :key="t.id"
+            class="turn-wrap"
+            :class="[t.role === 'customer' ? 'left' : 'right', { 'is-playing': playingTurnId === t.id }]"
+          >
             <div class="turn-head">
               <span>{{ roleLabel(t.role) }}{{ t.nodeName ? ` · ${t.nodeName}` : '' }}</span>
               <span class="tabular">Epoch #{{ t.epochNo }}</span>
             </div>
             <div class="t-bubble" :class="t.role">
               {{ t.text }}
+            </div>
+            <div
+              v-if="t.hasTurnAudio && detailRecord"
+              class="turn-audio-bar"
+              :class="{ 'is-playing': playingTurnId === t.id }"
+            >
+              <button
+                type="button"
+                class="turn-audio-btn"
+                :class="{ 'is-on': playingTurnId === t.id }"
+                :disabled="loadingTurnId === t.id"
+                :aria-busy="loadingTurnId === t.id"
+                :aria-label="loadingTurnId === t.id ? '音频加载中' : playingTurnId === t.id ? '暂停原声' : '播放原声'"
+                @click="toggleTurnAudio(t)"
+              >
+                {{ loadingTurnId === t.id ? '加载中' : playingTurnId === t.id ? '暂停' : '播放原声' }}
+              </button>
+              <span class="turn-audio-meta">
+                {{ turnChannelLabel(t.role) }}<template v-if="turnAudioDur(t)"> · <span class="tabular">{{ turnAudioDur(t) }}</span></template>
+              </span>
+              <a class="turn-audio-dl" :href="callRecordApi.turnAudioUrl(detailRecord.callUuid, t.id)" :download="`turn-${t.turnSeq}.wav`">下载</a>
             </div>
             <div v-if="hasDecisionTrace(t.decisionTrace)" class="trace-card" :class="{ 'is-dropped': t.decisionTrace.dropped }">
               <div class="trace-card-row">
@@ -283,7 +358,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { callRecordApi, crmApi, type CallRecordSummary, type CallRecordTurn } from '@/api/crm'
@@ -321,8 +396,102 @@ const filters = reactive({
   q: '',
   grade: '',
   direction: '',
-  markedValid: false
+  markedValid: false,
+  /** PC 端双日历绑定值 */
+  timeRange: null as [string, string] | null,
+  /** 移动端两个独立选择器的绑定值 */
+  startTime: '',
+  endTime: ''
 })
+
+/** 列表与导出共用的时间跨度 */
+const startTime = computed(() => {
+  if (appStore.isMobile) return filters.startTime || ''
+  return filters.timeRange?.[0] || ''
+})
+const endTime = computed(() => {
+  if (appStore.isMobile) return filters.endTime || ''
+  return filters.timeRange?.[1] || ''
+})
+
+const defaultTimeRange = [new Date(2000, 0, 1, 0, 0, 0), new Date(2000, 0, 1, 23, 59, 59)]
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+function fmtTime(d: Date): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+}
+
+function dayStart(offsetDays: number): Date {
+  const d = new Date()
+  d.setHours(0, 0, 0, 0)
+  d.setDate(d.getDate() + offsetDays)
+  return d
+}
+
+function dayEnd(offsetDays: number): Date {
+  const d = dayStart(offsetDays)
+  d.setHours(23, 59, 59, 0)
+  return d
+}
+
+/** 返回 [开始, 结束]；今天与近 N 天的结束取当前时刻，避免把未来算进范围 */
+function rangeForPreset(key: string): [string, string] | null {
+  switch (key) {
+    case 'today':
+      return [fmtTime(dayStart(0)), fmtTime(new Date())]
+    case 'yesterday':
+      return [fmtTime(dayStart(-1)), fmtTime(dayEnd(-1))]
+    case '7d':
+      return [fmtTime(dayStart(-6)), fmtTime(new Date())]
+    case '30d':
+      return [fmtTime(dayStart(-29)), fmtTime(new Date())]
+    default:
+      return null
+  }
+}
+
+const timeShortcuts = [
+  { text: '今天', value: () => [dayStart(0), new Date()] },
+  { text: '昨天', value: () => [dayStart(-1), dayEnd(-1)] },
+  { text: '近 7 天', value: () => [dayStart(-6), new Date()] },
+  { text: '近 30 天', value: () => [dayStart(-29), new Date()] }
+]
+
+const preset = ref('all')
+const mobilePresets = [
+  { key: 'all', label: '全部' },
+  { key: 'today', label: '今天' },
+  { key: '7d', label: '近7天' },
+  { key: '30d', label: '近30天' }
+]
+
+function applyPreset(key: string) {
+  preset.value = key
+  const range = key === 'all' ? null : rangeForPreset(key)
+  filters.startTime = range?.[0] || ''
+  filters.endTime = range?.[1] || ''
+  onFilterChange()
+}
+
+function onManualTimeChange() {
+  preset.value = 'all'
+  onFilterChange()
+}
+
+function resetFilters() {
+  filters.q = ''
+  filters.grade = ''
+  filters.direction = ''
+  filters.markedValid = false
+  filters.timeRange = null
+  filters.startTime = ''
+  filters.endTime = ''
+  preset.value = 'all'
+  onFilterChange()
+}
 
 const detailRecord = ref<CallRecordSummary | null>(null)
 const detailTurns = ref<CallRecordTurn[]>([])
@@ -341,6 +510,104 @@ const filteredDetailTurns = computed(() => {
       : isKbOrFallbackTrace(t.decisionTrace)
   })
 })
+
+// 单句原声：全局共用一个 <audio>，同一时刻只播放一条
+const playingTurnId = ref<number | null>(null)
+const loadingTurnId = ref<number | null>(null)
+let turnAudioEl: HTMLAudioElement | null = null
+/** 顶部全程录音：与单轮原声互斥播放 */
+const fullAudioRef = ref<HTMLAudioElement | null>(null)
+/** 详情请求序号：切换到另一条通话后，丢弃先前通话的迟到响应 */
+let detailSeq = 0
+
+function turnChannelLabel(role: CallRecordTurn['role']) {
+  if (role === 'customer') return '客户声道'
+  if (role === 'agent') return '坐席声道'
+  return 'AI 声道'
+}
+
+function turnAudioDur(t: CallRecordTurn) {
+  if (t.audioStartMs == null || t.audioEndMs == null || t.audioEndMs <= t.audioStartMs) return ''
+  return `${((t.audioEndMs - t.audioStartMs) / 1000).toFixed(1)}s`
+}
+
+function warnTurnAudio() {
+  ElMessage.warning('原声加载失败，请稍后重试')
+}
+
+// 暂停并释放当前轮次音频（关闭抽屉、切换到其他录音时调用）
+function stopTurnAudio() {
+  const el = turnAudioEl
+  if (!el) return
+  el.onended = null
+  el.onerror = null
+  el.pause()
+  el.removeAttribute('src')
+  el.load()
+  turnAudioEl = null
+  playingTurnId.value = null
+  loadingTurnId.value = null
+}
+
+async function toggleTurnAudio(t: CallRecordTurn) {
+  const callUuid = detailRecord.value?.callUuid
+  if (!callUuid || !t.hasTurnAudio) return
+
+  if (playingTurnId.value === t.id && turnAudioEl) {
+    turnAudioEl.pause()
+    playingTurnId.value = null
+    return
+  }
+
+  // 全程录音与单轮原声互斥：同一时刻只出一路声音
+  if (fullAudioRef.value && !fullAudioRef.value.paused) {
+    fullAudioRef.value.pause()
+  }
+
+  // 同一条暂停后继续播：复用已加载的音频，其余情况释放上一条再切播
+  if (!(turnAudioEl && turnAudioEl.dataset.turnId === String(t.id))) {
+    stopTurnAudio()
+    const el = new Audio()
+    el.preload = 'auto'
+    el.dataset.turnId = String(t.id)
+    el.onended = () => {
+      if (turnAudioEl === el) playingTurnId.value = null
+    }
+    el.onerror = () => {
+      if (turnAudioEl !== el) return
+      warnTurnAudio()
+      stopTurnAudio()
+    }
+    el.src = callRecordApi.turnAudioUrl(callUuid, t.id)
+    turnAudioEl = el
+  }
+
+  const el = turnAudioEl
+  loadingTurnId.value = t.id
+  try {
+    await el.play()
+  } catch (e) {
+    // 被切播/暂停打断属正常情况，仅真实加载失败才提示
+    if (turnAudioEl === el && !(e instanceof DOMException && e.name === 'AbortError') && !el.error) {
+      warnTurnAudio()
+    }
+    if (turnAudioEl === el && el.error) stopTurnAudio()
+    return
+  } finally {
+    if (turnAudioEl === el) loadingTurnId.value = null
+  }
+  if (turnAudioEl === el && !el.paused) playingTurnId.value = t.id
+}
+
+watch(drawerOpen, open => {
+  if (!open) stopTurnAudio()
+})
+// 筛选后正在播放的轮次被隐藏：随之停止，避免声音与可见内容不一致
+watch(traceFilter, () => {
+  const id = playingTurnId.value
+  if (id != null && !filteredDetailTurns.value.some(t => t.id === id)) stopTurnAudio()
+})
+onBeforeUnmount(stopTurnAudio)
 
 async function copyCallId(id?: string) {
   if (!id) return
@@ -393,6 +660,8 @@ async function loadRecords() {
       grade: filters.grade,
       direction: filters.direction,
       markedValid: filters.markedValid,
+      startTime: startTime.value,
+      endTime: endTime.value,
       page: pagination.page,
       pageSize: pagination.pageSize
     })
@@ -412,6 +681,8 @@ async function loadRecords() {
 }
 
 async function openDetail(callUuid: string) {
+  stopTurnAudio()
+  const seq = ++detailSeq
   detailRecord.value = null
   detailTurns.value = []
   detailAudioUrl.value = ''
@@ -421,13 +692,17 @@ async function openDetail(callUuid: string) {
   detailLoading.value = true
   try {
     const res = await callRecordApi.detail(callUuid)
+    if (seq !== detailSeq) return
     detailRecord.value = res.record
     detailTurns.value = res.turns || []
     detailAudioUrl.value = res.record?.hasAudio ? callRecordApi.audioUrl(callUuid) : ''
   } catch (e: unknown) {
+    if (seq !== detailSeq) return
     ElMessage.error(e instanceof Error ? e.message : '加载通话回放失败')
   } finally {
-    detailLoading.value = false
+    if (seq === detailSeq) {
+      detailLoading.value = false
+    }
   }
 }
 
@@ -461,7 +736,9 @@ function exportCsv() {
     q: filters.q,
     grade: filters.grade,
     direction: filters.direction,
-    markedValid: filters.markedValid
+    markedValid: filters.markedValid,
+    startTime: startTime.value,
+    endTime: endTime.value
   })
   const a = document.createElement('a')
   a.href = url
@@ -502,6 +779,24 @@ onMounted(loadRecords)
 .kpi-val small { font-size: 12px; font-weight: 500; color: var(--app-text-secondary); }
 .list-card { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
 .filter-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.time-range-pick { width: 360px; max-width: 100%; }
+.time-chips { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; min-width: 0; }
+.time-chip {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface);
+  color: var(--app-text-secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+.time-chip.is-active {
+  border-color: var(--app-primary);
+  background: var(--app-primary-soft);
+  color: var(--app-primary);
+  font-weight: 600;
+}
 .sub-line { font-size: 12px; color: var(--app-text-muted); }
 .detail-body { display: flex; flex-direction: column; gap: 12px; }
 .audio-strip {
@@ -551,7 +846,50 @@ onMounted(loadRecords)
   font-size: 12px;
 }
 .transcript-list { display: flex; flex-direction: column; gap: 12px; }
-.turn-wrap { display: flex; flex-direction: column; gap: 4px; max-width: 88%; }
+.turn-wrap { display: flex; flex-direction: column; gap: 4px; max-width: 88%; min-width: 0; }
+.turn-wrap.is-playing .t-bubble { box-shadow: 0 0 0 2px var(--app-primary); }
+.turn-audio-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 3px 6px 3px 3px;
+  border-radius: 999px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface-subtle);
+  font-size: 11px;
+  color: var(--app-text-secondary);
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.turn-audio-bar.is-playing {
+  border-color: var(--app-primary);
+  background: var(--app-primary-soft);
+}
+.turn-audio-btn {
+  flex: none;
+  min-height: 24px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 999px;
+  background: var(--app-surface);
+  color: var(--app-primary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+}
+.turn-audio-btn.is-on { background: var(--app-primary); color: #fff; }
+.turn-audio-meta { white-space: nowrap; }
+.turn-audio-dl { flex: none; color: var(--app-primary); text-decoration: none; white-space: nowrap; }
+.turn-audio-dl:hover { text-decoration: underline; }
+
+@media (max-width: 767px) {
+  .turn-audio-bar { border-radius: 10px; gap: 2px 10px; }
+  .turn-audio-btn { min-height: 40px; min-width: 44px; padding: 0 12px; font-size: 12px; }
+  .turn-audio-dl { padding: 8px 6px; }
+}
 .turn-wrap.left { align-self: flex-start; }
 .turn-wrap.right { align-self: flex-end; align-items: flex-end; }
 .turn-head { font-size: 11px; color: var(--app-text-muted); display: flex; gap: 8px; }
@@ -704,6 +1042,11 @@ onMounted(loadRecords)
 .m-sub { font-size: 12px; color: var(--app-text-muted); }
 @media (max-width: 767px) {
   .mob-touch { min-height: 40px; }
+  .time-chip { min-height: 40px; box-sizing: border-box; }
   .filter-bar > .el-input, .filter-bar > .el-select { width: 100% !important; max-width: none !important; }
+  .filter-bar > .time-single-pick { width: 100% !important; max-width: none !important; min-width: 0; }
+  .time-single-pick { --el-input-height: 40px; height: 40px; }
+  .time-single-pick :deep(.el-input__wrapper) { min-height: 40px; height: 40px; box-sizing: border-box; }
+  .filter-bar > .el-button { flex: 1 1 calc(50% - 6px); min-width: 110px; min-height: 40px; margin-left: 0; }
 }
 </style>

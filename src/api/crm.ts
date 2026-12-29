@@ -37,6 +37,11 @@ export interface CallRecordTurn {
   nodeName: string
   decisionTrace: Record<string, unknown> | null
   createdAt: string
+  /** 该轮在全程录音中的截取区间（毫秒），后端未截取时为 null */
+  audioStartMs?: number | null
+  audioEndMs?: number | null
+  /** 是否存在该轮的单声道截取音频 */
+  hasTurnAudio?: boolean
 }
 
 export interface CallRecordsResponse {
@@ -145,8 +150,10 @@ export interface InboundRoutesResponse {
 }
 
 export const callRecordApi = {
-  list(params?: { q?: string; grade?: string; direction?: string; markedValid?: boolean; limit?: number; page?: number; pageSize?: number }) {
+  list(params?: { q?: string; grade?: string; direction?: string; markedValid?: boolean; limit?: number; page?: number; pageSize?: number; startTime?: string; endTime?: string }) {
     const qs = new URLSearchParams()
+    if (params?.startTime) qs.set('startTime', params.startTime)
+    if (params?.endTime) qs.set('endTime', params.endTime)
     if (params?.q) qs.set('q', params.q)
     if (params?.grade) qs.set('grade', params.grade)
     if (params?.direction) qs.set('direction', params.direction)
@@ -172,8 +179,16 @@ export const callRecordApi = {
       `/api/v1/calls/records/${encodeURIComponent(callUuid)}/audio?_t=${Date.now()}`
     )
   },
-  exportUrl(params?: { q?: string; grade?: string; direction?: string; markedValid?: boolean }) {
+  // 单轮截取的单声道原声，同样由浏览器直接访问，租户以查询参数携带
+  turnAudioUrl(callUuid: string, turnId: number) {
+    return appendTenantQuery(
+      `/api/v1/calls/records/${encodeURIComponent(callUuid)}/turns/${turnId}/audio`
+    )
+  },
+  exportUrl(params?: { q?: string; grade?: string; direction?: string; markedValid?: boolean; startTime?: string; endTime?: string }) {
     const qs = new URLSearchParams()
+    if (params?.startTime) qs.set('startTime', params.startTime)
+    if (params?.endTime) qs.set('endTime', params.endTime)
     if (params?.q) qs.set('q', params.q)
     if (params?.grade) qs.set('grade', params.grade)
     if (params?.direction) qs.set('direction', params.direction)

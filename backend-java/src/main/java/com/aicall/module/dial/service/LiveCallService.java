@@ -870,6 +870,12 @@ public class LiveCallService {
                 String text = String.valueOf(event.getOrDefault("text", ""));
                 String nodeName = String.valueOf(event.getOrDefault("nodeName", ""));
                 String tag = String.valueOf(event.getOrDefault("tag", ""));
+                Integer audioStartMs = nonNegativeInt(event.get("audioStartMs"));
+                Integer audioEndMs = nonNegativeInt(event.get("audioEndMs"));
+                if (audioStartMs == null || audioEndMs == null || audioEndMs <= audioStartMs) {
+                    audioStartMs = null;
+                    audioEndMs = null;
+                }
 
                 Map<String, Object> msg = new LinkedHashMap<>();
                 msg.put("role", role);
@@ -907,7 +913,7 @@ public class LiveCallService {
                 }
 
                 persistTurn(internalUuid, seq, epoch, role, text,
-                        toLong(event.get("nodeId")), nodeName, event.get("decisionTrace"));
+                        toLong(event.get("nodeId")), nodeName, event.get("decisionTrace"), audioStartMs, audioEndMs);
 
                 jdbcTemplate.update(
                         "UPDATE call_record SET rounds = ?, grade = ?, duration_sec = ? WHERE call_uuid = ? AND status <> 'ended'",
@@ -1178,7 +1184,24 @@ public class LiveCallService {
         if (clean.isEmpty() || clean.length() > 500) {
             throw new BizException(422, "人工回复内容不能为空且不超过 500 字");
         }
-        runtimeClient.controlLiveCall(callUuid, Map.of("action", "agent_say", "text", clean));
+        Map<String, Object> agentSayRes = null;
+        try {
+            agentSayRes = runtimeClient.controlLiveCall(callUuid, Map.of("action", "agent_say", "text", clean));
+        } catch (BizException e) {
+            throw e;
+        } catch (Exception e) {
+            log.debug("Runtime agent_say for {} returned no audio span: {}", callUuid, e.toString());
+        }
+        Integer audioStartMs = null;
+        Integer audioEndMs = null;
+        if (agentSayRes != null) {
+            audioStartMs = nonNegativeInt(agentSayRes.get("audioStartMs"));
+            audioEndMs = nonNegativeInt(agentSayRes.get("audioEndMs"));
+            if (audioStartMs == null || audioEndMs == null || audioEndMs <= audioStartMs) {
+                audioStartMs = null;
+                audioEndMs = null;
+            }
+        }
         Map<String, Object> msg = new LinkedHashMap<>();
         msg.put("role", "agent");
         msg.put("text", clean);
@@ -1200,7 +1223,7 @@ public class LiveCallService {
             epoch = st.turnEpoch;
             view = toCallViewLocked(st);
         }
-        persistTurn(callUuid, seq, epoch, "agent", clean, null, "人工接管", null);
+        persistTurn(callUuid, seq, epoch, "agent", clean, null, "人工接管", null, audioStartMs, audioEndMs);
         wsHandler.broadcast(st.tenantId, st.ownerUserId, Map.of(
                 "type", "call.turn",
                 "callUuid", callUuid,
@@ -1706,6 +1729,14 @@ public class LiveCallService {
             String callUuid, int seq, int epoch, String role, String text,
             Long nodeId, String nodeName, Object decisionTrace
     ) {
+        persistTurn(callUuid, seq, epoch, role, text, nodeId, nodeName, decisionTrace, null, null);
+    }
+
+    private void persistTurn(
+            String callUuid, int seq, int epoch, String role, String text,
+            Long nodeId, String nodeName, Object decisionTrace,
+            Integer audioStartMs, Integer audioEndMs
+    ) {
         try {
             CallTurn t = new CallTurn();
             t.setCallUuid(callUuid);
@@ -1716,6 +1747,8 @@ public class LiveCallService {
             t.setNodeId(nodeId);
             t.setNodeName(nodeName == null ? "" : (nodeName.length() > 128 ? nodeName.substring(0, 128) : nodeName));
             t.setDecisionTraceJson(decisionTrace == null ? null : objectMapper.writeValueAsString(decisionTrace));
+            t.setAudioStartMs(audioStartMs);
+            t.setAudioEndMs(audioEndMs);
             t.setCreatedAt(LocalDateTime.now());
             turnMapper.insert(t);
         } catch (Exception e) {
@@ -1765,6 +1798,22 @@ public class LiveCallService {
             return Integer.parseInt(String.valueOf(v));
         } catch (Exception e) {
             return def;
+        }
+    }
+
+    /** A non-negative integer, or null when {@code v} is missing or is not one. */
+    private Integer nonNegativeInt(Object v) {
+        if (v == null) return null;
+        try {
+            if (v instanceof Number n) {
+                long l = n.longValue();
+                if (l < 0 || l > Integer.MAX_VALUE || l != n.doubleValue()) return null;
+                return (int) l;
+            }
+            long l = Long.parseLong(String.valueOf(v).trim());
+            return (l < 0 || l > Integer.MAX_VALUE) ? null : (int) l;
+        } catch (Exception e) {
+            return null;
         }
     }
 

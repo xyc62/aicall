@@ -117,6 +117,22 @@ class LiveCallSession:
     guard_task: asyncio.Task | None = None
     media: dict[str, Any] = field(default_factory=dict)   # speak / hangup / busy hooks of the real media path
     guard_line: bool = False   # the line on the air is a guard line (a silence prompt): the customer may always cut it
+    customer_turn_start_ms: int | None = None   # recording offset of the first uplink frame of the customer turn being heard
+    customer_turn_end_ms: int | None = None     # recording offset after the last uplink frame of that turn
+
+
+def _apply_audio_span(payload: dict[str, Any], span: tuple[int, int] | None) -> None:
+    """Attach a turn's ``audioStartMs`` / ``audioEndMs`` (offsets in the stereo recording) when it has audio."""
+    if span and span[1] > span[0]:
+        payload["audioStartMs"] = span[0]
+        payload["audioEndMs"] = span[1]
+
+
+def _span_of(start_ms: Any, end_ms: Any) -> tuple[int, int] | None:
+    """A ``(start, end)`` pair stored as two fields, as a span when both ends are known."""
+    if isinstance(start_ms, int) and isinstance(end_ms, int) and end_ms > start_ms:
+        return (start_ms, end_ms)
+    return None
 
 
 # Defaults follow aisip guards.silence_* and fallback.user_no_feedback; override with configs["guards"]
@@ -337,6 +353,7 @@ class LiveCallExecutor:
                 index = session.silence_prompt_count % len(prompts)
                 prompt_text = prompts[index]
                 fallback_key = session.last_preset_key
+        span: tuple[int, int] | None = None
         if exceed_reason:
             await self._guard_hangup(session, exceed_reason, exceed_text)
             return
@@ -357,8 +374,8 @@ class LiveCallExecutor:
                 return  # not counted and not reported: the customer was told nothing, the hang-up clocks keep running
             session.silence_prompt_count += 1  # only prompts the customer could actually hear count
             log.info("Call %s: customer quiet for %.0fs, silence prompt #%d", session.call_uuid, quiet, session.silence_prompt_count)
-            self._say_on_line(session, pcm)
-        await self._notify({
+            span = self._say_on_line(session, pcm)
+        payload = {
             "eventId": uuid.uuid4().hex,
             "type": "call.turn",
             "callUuid": session.call_uuid,
@@ -366,22 +383,30 @@ class LiveCallExecutor:
             "text": prompt_text,
             "nodeName": "静默提醒",
             "tag": "静默提醒",
-        })
+        }
+        _apply_audio_span(payload, span)
+        await self._notify(payload)
 
-    def _say_on_line(self, session: LiveCallSession, pcm: bytes) -> None:
-        """Put a guard line on the real line and into the recording. The caller holds the session lock."""
+    def _say_on_line(self, session: LiveCallSession, pcm: bytes) -> tuple[int, int] | None:
+        """Put a guard line on the real line and into the recording. The caller holds the session lock.
+
+        Returns the line's ``(start_ms, end_ms)`` in the recording, or ``None`` when it was not recorded.
+        """
         session.guard_line = True
+        span = None
         if session.recorder:
-            session.recorder.append_mono_turn("ai", pcm)
+            span = session.recorder.append_mono_turn("ai", pcm)
         self._note_ai_speech(session, pcm)
         speak = session.media.get("speak")
         if speak:
             with contextlib.suppress(Exception):
                 speak(pcm)
+        return span
 
     async def _guard_hangup(self, session: LiveCallSession, reason: str, farewell: str) -> None:
         log.info("Guard on call %s: %s", session.call_uuid, reason)
         pcm = b""
+        span: tuple[int, int] | None = None
         if farewell:
             pcm = await self._speech_for(
                 session, {"text": farewell, "presetKey": "fb_silence_exceed", "nodeName": "静默收尾"}, None
@@ -393,7 +418,7 @@ class LiveCallExecutor:
                 return
             if pcm:
                 goodbye_ms = len(pcm) // 16
-                self._say_on_line(session, pcm)
+                span = self._say_on_line(session, pcm)
             hangup = session.media.get("hangup")
             if hangup is not None:
                 # The media path ends the call itself once the farewell has played out
@@ -401,7 +426,7 @@ class LiveCallExecutor:
                     hangup(reason, drain=True)
             audio_path = await self._cleanup_call(session, close_media_stream=hangup is None)
         if pcm:
-            await self._notify({
+            payload = {
                 "eventId": uuid.uuid4().hex,
                 "type": "call.turn",
                 "callUuid": session.call_uuid,
@@ -409,7 +434,9 @@ class LiveCallExecutor:
                 "text": farewell,
                 "nodeName": "静默收尾",
                 "tag": "静默收尾",
-            })
+            }
+            _apply_audio_span(payload, span)
+            await self._notify(payload)
         await self._notify({
             "eventId": uuid.uuid4().hex,
             "type": "call.ended",
@@ -433,7 +460,7 @@ class LiveCallExecutor:
         for m in session.opening_msgs:
             if session.ended:
                 break
-            await self._notify({
+            payload = {
                 "eventId": uuid.uuid4().hex,
                 "type": "call.turn",
                 "callUuid": session.call_uuid,
@@ -444,7 +471,9 @@ class LiveCallExecutor:
                 "turnEpoch": session.init_turn_epoch,
                 "grade": session.init_grade,
                 "decisionTrace": entry_trace,
-            })
+            }
+            _apply_audio_span(payload, _span_of(m.get("audioStartMs"), m.get("audioEndMs")))
+            await self._notify(payload)
 
     def note_customer_speech(self, call_uuid: str) -> None:
         """The customer's voice was really heard on the line: the silence guards start over."""
@@ -470,10 +499,18 @@ class LiveCallExecutor:
         allowed, needed_pct, _mode = self._engine.line_policy(dialogue)
         return allowed, needed_pct
 
-    def append_uplink_pcm(self, call_uuid: str, pcm_bytes: bytes) -> None:
+    def append_uplink_pcm(self, call_uuid: str, pcm_bytes: bytes) -> tuple[int, int] | None:
+        """Write an uplink frame into the customer track. Returns its ``(start_ms, end_ms)`` in the recording, or None."""
+        span: tuple[int, int] | None = None
         s = self._calls.get(self.resolve_call_uuid(call_uuid))
-        if s and not s.ended and s.recorder:
-            s.recorder.append_mono_stream("customer", pcm_bytes)
+        if s and not s.ended and s.recorder and pcm_bytes:
+            span = s.recorder.append_mono_stream("customer", pcm_bytes)
+            if span is not None:
+                # Fallback span for callers that do not track the utterance themselves (the VAD-less media paths)
+                if s.customer_turn_start_ms is None:
+                    s.customer_turn_start_ms = span[0]
+                s.customer_turn_end_ms = span[1]
+        return span
 
     def start_call(
         self,
@@ -555,9 +592,17 @@ class LiveCallExecutor:
                 opening_msgs = session.opening_msgs
 
                 async def _pre_synth_opening() -> bytes:
+                    # Each line goes into the recording exactly once, here, and remembers its span in the recording
                     buf = bytearray()
                     for m in opening_msgs:
-                        buf.extend(await self._speech_for(session, m, http_client))
+                        msg_pcm = await self._speech_for(session, m, http_client)
+                        span = None
+                        if msg_pcm:
+                            buf.extend(msg_pcm)
+                            if session.recorder:
+                                span = session.recorder.append_mono_turn("ai", msg_pcm)
+                        m["audioStartMs"] = span[0] if span else None
+                        m["audioEndMs"] = span[1] if span else None
                     return bytes(buf)
 
                 # Real WS media mode: pre-synthesize greeting immediately and wait for Chitu audiows to connect
@@ -565,8 +610,6 @@ class LiveCallExecutor:
                     opening_pcm = await _pre_synth_opening()
                     if not session.ended and opening_pcm:
                         session.opening_pcm = opening_pcm
-                        if session.recorder:
-                            session.recorder.append_mono_turn("ai", opening_pcm)
                     session.opening_ready.set()
                     if session.answered_notified:
                         self._note_ai_speech(session, opening_pcm)
@@ -585,8 +628,6 @@ class LiveCallExecutor:
                     return
                 if opening_pcm:
                     session.opening_pcm = opening_pcm
-                    if session.recorder:
-                        session.recorder.append_mono_turn("ai", opening_pcm)
                 session.opening_ready.set()
 
                 async with session.lock:
@@ -666,7 +707,11 @@ class LiveCallExecutor:
         playback_progress_pct: int = 100,
         client_epoch: int | None = None,
         utterance_id: str | None = None,
+        audio_start_ms: int | None = None,
+        audio_end_ms: int | None = None,
     ) -> dict[str, Any]:
+        """``audio_start_ms`` / ``audio_end_ms``: the span of the customer's speech in the recording, when the
+        media path (VAD) knows it better than the frame-arrival fallback."""
         resolved = self.resolve_call_uuid(call_uuid)
         session = self._calls.get(resolved)
         if session is None:
@@ -699,9 +744,13 @@ class LiveCallExecutor:
                     asr_cfg=self._state.configs.get("asr") or {},
                     strict=session.real_media,
                 )
+                agent_span: tuple[int, int] | None = None
                 async with session.lock:
                     if not session.ended and session.recorder:
-                        session.recorder.append_mono_turn("agent", agent_pcm)
+                        agent_span = session.recorder.append_mono_turn("agent", agent_pcm)
+                result = {"ok": True, "callUuid": call_uuid, "handover": True, "spoken": text}
+                _apply_audio_span(result, agent_span)
+                return result
             return {"ok": True, "callUuid": call_uuid, "handover": True, "spoken": text}
         if act == "customer_say":
             clean = (text or "").strip()
@@ -717,6 +766,7 @@ class LiveCallExecutor:
                 playback_progress_pct=playback_progress_pct,
                 client_epoch=client_epoch,
                 utterance_id=utterance_id,
+                audio_span=_span_of(audio_start_ms, audio_end_ms),
             )
         if act == "hangup":
             audio_path = await self._cleanup_call(session)
@@ -760,6 +810,7 @@ class LiveCallExecutor:
         playback_progress_pct: int = 100,
         client_epoch: int | None = None,
         utterance_id: str | None = None,
+        audio_span: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         async with session.lock:
             if session.ended:
@@ -770,19 +821,29 @@ class LiveCallExecutor:
                 session.silence_prompt_count = 0
             http_client = self._http_client_getter() if self._http_client_getter else None
 
+            cust_span: tuple[int, int] | None = None
             if record_customer_tts and session.recorder and user_text.strip():
                 # Only feeds the customer track of the recording: a failing engine must never break the turn
                 with contextlib.suppress(Exception):
-                    session.recorder.append_mono_turn("customer", await synthesize_pcm16(user_text.strip(), {}, http_client=None))
+                    cust_span = session.recorder.append_mono_turn(
+                        "customer", await synthesize_pcm16(user_text.strip(), {}, http_client=None)
+                    )
+            else:
+                # Real line: the customer's own voice is already in the recording, written by the uplink as it arrived
+                cust_span = audio_span or _span_of(session.customer_turn_start_ms, session.customer_turn_end_ms)
+                session.customer_turn_start_ms = None
+                session.customer_turn_end_ms = None
 
-            await self._notify({
+            cust_payload = {
                 "eventId": uuid.uuid4().hex,
                 "type": "call.turn",
                 "callUuid": session.call_uuid,
                 "role": "customer",
                 "text": user_text,
                 "nodeName": "客户语音识别",
-            })
+            }
+            _apply_audio_span(cust_payload, cust_span)
+            await self._notify(cust_payload)
             if session.ended:
                 return {"ok": False, "ended": True}
 
@@ -827,11 +888,12 @@ class LiveCallExecutor:
                 ai_pcm = await self._speech_for(session, m, http_client)
                 if session.ended:
                     break
+                ai_span: tuple[int, int] | None = None
                 if ai_pcm:
                     reply_pcm_buf.extend(ai_pcm)
                     if session.recorder:
-                        session.recorder.append_mono_turn("ai", ai_pcm)
-                await self._notify({
+                        ai_span = session.recorder.append_mono_turn("ai", ai_pcm)
+                ai_payload = {
                     "eventId": uuid.uuid4().hex,
                     "type": "call.turn",
                     "callUuid": session.call_uuid,
@@ -844,7 +906,9 @@ class LiveCallExecutor:
                     "isLlm": bool(m.get("isLlm") or trace.get("isLlm")),
                     "tag": tag,
                     "decisionTrace": trace,
-                })
+                }
+                _apply_audio_span(ai_payload, ai_span)
+                await self._notify(ai_payload)
 
             if reply_pcm_buf:
                 session.guard_line = False  # what goes on the air next is a dialogue line, bound by its node's policy
