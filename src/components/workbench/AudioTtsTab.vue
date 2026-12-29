@@ -475,6 +475,8 @@ const flowRows = computed<AudioRow[]>(() => {
   for (const flowList of [aiStore.flows[10], aiStore.flows[20]]) {
     flowList.forEach(f =>
       f.nodes.forEach(n => {
+        // 无话术文本的节点（如跳转节点）不进入录音列表与就绪进度分母
+        if ((n.aiword || '').trim().length === 0) return
         const itemKey = `flow_${n.id}`
         const meta = audioMap.value[itemKey]
         list.push({
@@ -495,21 +497,23 @@ const flowRows = computed<AudioRow[]>(() => {
 })
 
 const kbRows = computed<AudioRow[]>(() =>
-  aiStore.kbItems.map(k => {
-    const itemKey = `kb_${k.id}`
-    const meta = audioMap.value[itemKey]
-    return {
-      kind: 'kb',
-      id: k.id,
-      itemKey,
-      group: k.type,
-      name: k.title,
-      text: k.voices[0]?.text || '',
-      hasAudio: Boolean(meta?.exists),
-      source: meta?.source || 'record',
-      voiceCode: meta?.voiceCode || ''
-    }
-  })
+  aiStore.kbItems
+    .filter(k => (k.voices[0]?.text || '').trim().length > 0)
+    .map(k => {
+      const itemKey = `kb_${k.id}`
+      const meta = audioMap.value[itemKey]
+      return {
+        kind: 'kb',
+        id: k.id,
+        itemKey,
+        group: k.type,
+        name: k.title,
+        text: k.voices[0]?.text || '',
+        hasAudio: Boolean(meta?.exists),
+        source: meta?.source || 'record',
+        voiceCode: meta?.voiceCode || ''
+      }
+    })
 )
 
 const totalCount = computed(() => flowRows.value.length + kbRows.value.length)

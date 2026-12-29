@@ -495,7 +495,7 @@ function addNode(type: NodeTypeCode, pos?: { x: number; y: number }) {
           nodeType: 301,
           x,
           y,
-          aiword: '好的，正在为您流转至下一环节。',
+          aiword: '',
           isRecord: 0,
           enabledLlm: false,
           jumpType: 'next',
