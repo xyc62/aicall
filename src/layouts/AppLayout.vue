@@ -13,13 +13,14 @@
           <el-icon :size="18"><Menu /></el-icon>
         </el-button>
 
-        <div class="brand" @click="go('/mymain/main')">
+        <div class="brand" @click="go(appStore.firstAllowedRoute())">
           <span class="brand-logo">AI</span>
           <span class="brand-name">智能语音企业平台</span>
         </div>
 
-        <div class="top-mod-switch desktop-only">
+        <div v-if="appStore.allowedTopModules.length > 0" class="top-mod-switch desktop-only">
           <button
+            v-if="appStore.allowedTopModules.includes('workbench')"
             type="button"
             class="top-mod-btn"
             :class="{ active: appStore.topModule === 'workbench' }"
@@ -28,6 +29,7 @@
             AI工作台
           </button>
           <button
+            v-if="appStore.allowedTopModules.includes('crm')"
             type="button"
             class="top-mod-btn"
             :class="{ active: appStore.topModule === 'crm' }"
@@ -36,7 +38,7 @@
             客户中心
           </button>
           <button
-            v-if="appStore.isAdmin"
+            v-if="appStore.allowedTopModules.includes('admin')"
             type="button"
             class="top-mod-btn"
             :class="{ active: appStore.topModule === 'admin' }"
@@ -46,7 +48,7 @@
           </button>
         </div>
 
-        <button type="button" class="calling-pill desktop-only" @click="go('/call/calling')">
+        <button v-if="appStore.hasMenuAccess('/call/calling')" type="button" class="calling-pill desktop-only" @click="go('/call/calling')">
           <span class="pulse-dot" />
           <span>正在呼叫</span>
         </button>
@@ -70,7 +72,7 @@
           />
         </el-select>
 
-        <el-tooltip content="工作提醒" placement="bottom">
+        <el-tooltip v-if="appStore.hasMenuAccess('/crm/workremain')" content="工作提醒" placement="bottom">
           <el-button class="desktop-only" text circle aria-label="工作提醒" @click="go('/crm/workremain')">
             <el-icon :size="16"><Bell /></el-icon>
           </el-button>
@@ -104,8 +106,8 @@
               <el-dropdown-item v-if="appStore.user?.tenantName" disabled>
                 所属企业：{{ appStore.user.tenantName }}
               </el-dropdown-item>
-              <el-dropdown-item command="calling" divided>正在呼叫监看</el-dropdown-item>
-              <el-dropdown-item v-if="appStore.isAdmin" command="admin">进入系统管理</el-dropdown-item>
+              <el-dropdown-item v-if="appStore.hasMenuAccess('/call/calling')" command="calling" divided>正在呼叫监看</el-dropdown-item>
+              <el-dropdown-item v-if="appStore.allowedTopModules.includes('admin')" command="admin">进入系统管理</el-dropdown-item>
               <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
             </el-dropdown-menu>
           </template>
@@ -160,8 +162,9 @@
         :with-header="false"
       >
         <div class="mobile-nav-inner">
-          <div class="mobile-mod-tabs">
+          <div v-if="appStore.allowedTopModules.length > 0" class="mobile-mod-tabs">
             <button
+              v-if="appStore.allowedTopModules.includes('workbench')"
               type="button"
               class="top-mod-btn"
               :class="{ active: appStore.topModule === 'workbench' }"
@@ -170,6 +173,7 @@
               AI工作台
             </button>
             <button
+              v-if="appStore.allowedTopModules.includes('crm')"
               type="button"
               class="top-mod-btn"
               :class="{ active: appStore.topModule === 'crm' }"
@@ -178,7 +182,7 @@
               客户中心
             </button>
             <button
-              v-if="appStore.isAdmin"
+              v-if="appStore.allowedTopModules.includes('admin')"
               type="button"
               class="top-mod-btn"
               :class="{ active: appStore.topModule === 'admin' }"
@@ -213,50 +217,30 @@
       </main>
     </div>
 
-    <!-- 移动端底部 4 项安全区导航 -->
-    <nav v-if="appStore.isMobile" class="mobile-bottom-nav" aria-label="移动端主导航">
+    <!-- 移动端底部安全区导航（按菜单权限动态生成） -->
+    <nav
+      v-if="appStore.isMobile && mobileBottomItems.length > 0"
+      class="mobile-bottom-nav"
+      aria-label="移动端主导航"
+      :style="{ gridTemplateColumns: `repeat(${mobileBottomItems.length}, 1fr)` }"
+    >
       <button
+        v-for="item in mobileBottomItems"
+        :key="item.path"
         type="button"
         class="mobile-bottom-btn"
-        :class="{ active: route.path === '/mymain/main' }"
-        @click="go('/mymain/main')"
+        :class="{ active: item.active }"
+        @click="go(item.path)"
       >
-        <el-icon :size="18"><HomeFilled /></el-icon>
-        <span>主页</span>
-      </button>
-      <button
-        type="button"
-        class="mobile-bottom-btn"
-        :class="{ active: route.path === '/call/calling' || route.path.startsWith('/dialcenter') }"
-        @click="go('/call/calling')"
-      >
-        <el-icon :size="18"><PhoneFilled /></el-icon>
-        <span>正在呼叫</span>
-      </button>
-      <button
-        type="button"
-        class="mobile-bottom-btn"
-        :class="{ active: route.path.startsWith('/bot') }"
-        @click="go('/bot/botview')"
-      >
-        <el-icon :size="18"><Cpu /></el-icon>
-        <span>BOT话术</span>
-      </button>
-      <button
-        type="button"
-        class="mobile-bottom-btn"
-        :class="{ active: route.path.startsWith('/crm') }"
-        @click="go('/crm/mycustomer')"
-      >
-        <el-icon :size="18"><UserFilled /></el-icon>
-        <span>客户</span>
+        <el-icon :size="18"><component :is="item.icon" /></el-icon>
+        <span>{{ item.label }}</span>
       </button>
     </nav>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, watch } from 'vue'
+import { computed, onMounted, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -291,7 +275,27 @@ const aiStore = useAiCallStore()
 
 const userInitial = computed(() => (appStore.user?.displayName || appStore.user?.username || 'A').charAt(0).toUpperCase())
 
-const currentNavGroups = computed(() => {
+interface NavItemDef {
+  path: string
+  title: string
+  icon: Component
+  badge?: number
+}
+
+interface NavGroupDef {
+  label: string
+  short: string
+  items: NavItemDef[]
+}
+
+/** 仅保留当前账号有权限访问的菜单项，并剔除空分组 */
+function filterNavGroups(groups: NavGroupDef[]): NavGroupDef[] {
+  return groups
+    .map(group => ({ ...group, items: group.items.filter(item => appStore.hasMenuAccess(item.path)) }))
+    .filter(group => group.items.length > 0)
+}
+
+const allNavGroups = computed<NavGroupDef[]>(() => {
   if (appStore.topModule === 'admin' && appStore.isAdmin) {
     if (appStore.isSuperAdmin) {
       return [
@@ -402,6 +406,19 @@ const currentNavGroups = computed(() => {
   ]
 })
 
+const currentNavGroups = computed<NavGroupDef[]>(() => filterNavGroups(allNavGroups.value))
+
+/** 移动端底部导航可见项（按菜单权限过滤） */
+const mobileBottomItems = computed(() => {
+  const defs = [
+    { path: '/mymain/main', label: '主页', icon: HomeFilled, active: route.path === '/mymain/main' },
+    { path: '/call/calling', label: '正在呼叫', icon: PhoneFilled, active: route.path === '/call/calling' || route.path.startsWith('/dialcenter') },
+    { path: '/bot/botview', label: 'BOT话术', icon: Cpu, active: route.path.startsWith('/bot') },
+    { path: '/crm/mycustomer', label: '客户', icon: UserFilled, active: route.path.startsWith('/crm') }
+  ]
+  return defs.filter(item => appStore.hasMenuAccess(item.path))
+})
+
 function go(path: string) {
   appStore.mobileDrawerOpen = false
   if (route.path === path && Object.keys(route.query).length === 0) return
@@ -410,11 +427,7 @@ function go(path: string) {
 
 function switchTopModule(mod: TopModuleKey, navigate = true) {
   appStore.topModule = mod
-  if (navigate) {
-    if (mod === 'crm') go('/crm/mycustomer')
-    else if (mod === 'admin') go(appStore.isSuperAdmin ? '/admin/tenants' : '/admin/users')
-    else go('/bot/botview')
-  }
+  if (navigate) go(appStore.firstAllowedRoute(mod))
 }
 
 async function handleSwitchTenant(tenantId: number) {
@@ -689,7 +702,6 @@ async function handleUserCommand(cmd: string) {
   background: var(--app-surface);
   border-top: 1px solid var(--app-border);
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
   flex-shrink: 0;
   z-index: 30;
 }

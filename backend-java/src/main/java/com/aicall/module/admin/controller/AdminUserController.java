@@ -13,6 +13,7 @@ import com.aicall.module.admin.service.TenantService;
 import com.aicall.module.admin.service.UserQueryService;
 import com.aicall.security.AuthContext;
 import com.aicall.security.AuthUser;
+import com.aicall.security.MenuRegistry;
 import com.aicall.security.RequireAdmin;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
@@ -76,7 +77,8 @@ public class AdminUserController {
             String seatNumber,
             String mobile,
             Boolean pushEnabled,
-            List<String> pushLevels
+            List<String> pushLevels,
+            List<String> allowedMenus
     ) {}
 
     public record UpdateUserReq(
@@ -86,7 +88,9 @@ public class AdminUserController {
             String seatNumber,
             String mobile,
             Boolean pushEnabled,
-            List<String> pushLevels
+            List<String> pushLevels,
+            List<String> allowedMenus,
+            Boolean resetAllowedMenus
     ) {}
 
     public record ResetPwdReq(@NotBlank @Size(min = 6, max = 64) String password) {}
@@ -128,6 +132,9 @@ public class AdminUserController {
     @PostMapping
     public R<Map<String, Object>> create(@Valid @RequestBody CreateUserReq req, HttpServletRequest httpReq) {
         AuthUser actor = AuthContext.get(httpReq);
+        if (!actor.isSuperAdmin() && req.allowedMenus() != null) {
+            throw new BizException(403, "仅平台超级管理员可配置账号操作目录");
+        }
         Long targetTenantId = actor.isSuperAdmin()
                 ? (req.tenantId() == null ? actor.tenantId() : req.tenantId())
                 : actor.tenantId();
@@ -177,18 +184,34 @@ public class AdminUserController {
         u.setMobile(mobile);
         u.setPushEnabled(Boolean.TRUE.equals(req.pushEnabled()) ? 1 : 0);
         u.setPushLevels(levelsJson);
+        String createMenuNote = "";
+        if ("SUPER_ADMIN".equalsIgnoreCase(role)) {
+            u.setAllowedMenus(null);
+        } else if (!actor.isSuperAdmin() && actor.allowedMenus() != null && req.allowedMenus() == null) {
+            // 受限的企业管理员新建的账号不得为「未限制」，否则可制造无限制傀儡账号；继承创建者目录的交集
+            List<String> inherited = MenuRegistry.sanitizeForRole(actor.allowedMenus(), role);
+            u.setAllowedMenus(MenuRegistry.toJson(inherited, objectMapper));
+            createMenuNote = "，继承操作目录 " + inherited;
+        } else if (req.allowedMenus() != null) {
+            List<String> menus = MenuRegistry.validateAndNormalize(req.allowedMenus(), role);
+            u.setAllowedMenus(MenuRegistry.toJson(menus, objectMapper));
+            createMenuNote = "，配置操作目录 " + menus;
+        }
         u.setCreatedAt(LocalDateTime.now());
         u.setUpdatedAt(LocalDateTime.now());
         userMapper.insert(u);
 
         auditLogService.record(targetTenantId, actor.username(), "USER_CREATE", "user",
-                String.valueOf(u.getId()), "新增账号 " + uname + " (" + role + ")");
+                String.valueOf(u.getId()), "新增账号 " + uname + " (" + role + ")" + createMenuNote);
         return R.ok(toPublic(u, List.of(), tenant));
     }
 
     @PutMapping("/{id}")
     public R<Map<String, Object>> update(@PathVariable Long id, @RequestBody UpdateUserReq req, HttpServletRequest httpReq) {
         AuthUser actor = AuthContext.get(httpReq);
+        if (!actor.isSuperAdmin() && (req.allowedMenus() != null || Boolean.TRUE.equals(req.resetAllowedMenus()))) {
+            throw new BizException(403, "仅平台超级管理员可配置账号操作目录");
+        }
         SysUser u = requireManageableUser(actor, id);
 
         String targetRole = req.role() != null ? normalizeRole(req.role(), actor) : u.getRole();
@@ -225,17 +248,43 @@ public class AdminUserController {
             u.setSeatNumber(seat);
         }
         if (req.displayName() != null && !req.displayName().isBlank()) u.setDisplayName(req.displayName().trim());
-        if (req.role() != null) u.setRole(targetRole);
         if (req.enabled() != null) u.setEnabled(req.enabled() ? 1 : 0);
         if (req.mobile() != null) u.setMobile(normalizeMobile(req.mobile()));
         if (req.pushEnabled() != null) u.setPushEnabled(req.pushEnabled() ? 1 : 0);
         if (req.pushLevels() != null) u.setPushLevels(serializeLevels(req.pushLevels()));
+        String previousRole = u.getRole();
+        u.setRole(targetRole);
+
+        // 操作目录：仅 SUPER_ADMIN 可显式配置/重置；角色变更时自动收敛越界目录
+        String beforeMenus = u.getAllowedMenus();
+        if ("SUPER_ADMIN".equalsIgnoreCase(targetRole) || Boolean.TRUE.equals(req.resetAllowedMenus())) {
+            u.setAllowedMenus(null);
+        } else if (req.allowedMenus() != null) {
+            u.setAllowedMenus(MenuRegistry.toJson(
+                    MenuRegistry.validateAndNormalize(req.allowedMenus(), targetRole), objectMapper));
+        } else if (!Objects.equals(previousRole, targetRole)) {
+            u.setAllowedMenus(MenuRegistry.toJson(
+                    MenuRegistry.sanitizeForRole(
+                            MenuRegistry.parseAllowedMenus(beforeMenus, objectMapper), targetRole), objectMapper));
+        }
+        String menuNote = "";
+        if (!Objects.equals(beforeMenus, u.getAllowedMenus())) {
+            menuNote = u.getAllowedMenus() == null
+                    ? "，重置操作目录为默认"
+                    : "，更新操作目录 " + MenuRegistry.parseAllowedMenus(u.getAllowedMenus(), objectMapper);
+        }
         u.setUpdatedAt(LocalDateTime.now());
         userMapper.updateById(u);
+        if (u.getAllowedMenus() == null && beforeMenus != null) {
+            // 默认字段策略不会把 NULL 写库：显式置 NULL，保证「重置操作目录」/「升级为超管」真正生效
+            userMapper.update(null, new LambdaUpdateWrapper<SysUser>()
+                    .eq(SysUser::getId, id)
+                    .set(SysUser::getAllowedMenus, null));
+        }
         userQueryService.evictUser(id);
 
         auditLogService.record(u.getTenantId(), actor.username(), "USER_UPDATE", "user",
-                String.valueOf(id), "更新账号 " + u.getUsername());
+                String.valueOf(id), "更新账号 " + u.getUsername() + menuNote);
         List<Map<String, Object>> bound = lineMapper.selectList(
                 new LambdaQueryWrapper<SipLine>().eq(SipLine::getOwnerUserId, id))
                 .stream().map(l -> Map.<String, Object>of("id", l.getId(), "name", l.getName())).toList();
@@ -395,6 +444,8 @@ public class AdminUserController {
         m.put("mobile", u.getMobile());
         m.put("pushEnabled", u.getPushEnabled() != null && u.getPushEnabled() == 1);
         m.put("pushLevels", levels);
+        m.put("allowedMenus", "SUPER_ADMIN".equalsIgnoreCase(u.getRole()) ? null
+                : MenuRegistry.parseAllowedMenus(u.getAllowedMenus(), objectMapper));
         m.put("lines", lines);
         m.put("lastLoginAt", u.getLastLoginAt());
         m.put("createdAt", u.getCreatedAt());

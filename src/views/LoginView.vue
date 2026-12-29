@@ -80,18 +80,16 @@ const password = ref(isDev ? 'admin123456' : '')
 const agreed = ref(true)
 const submitting = ref(false)
 
-function resolveSafeRedirect(profile: { isAdmin: boolean; isSuperAdmin?: boolean; role?: string }): string {
-  const isSuper = Boolean(profile.isSuperAdmin || profile.role === 'SUPER_ADMIN')
+/** 登录成功后的跳转目标：仅当 redirect 安全且有菜单权限时才回跳，否则落到首个可访问页面 */
+function resolveSafeRedirect(): string {
+  const fallback = appStore.firstAllowedRoute()
   const raw = typeof route.query.redirect === 'string' ? route.query.redirect : ''
   if (raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/login')) {
-    if (raw.startsWith('/admin') && !profile.isAdmin) {
-      return '/bot/botview'
-    }
-    return raw
+    // redirect 可能带 query/hash，取 pathname 做菜单权限判断
+    const redirectPath = raw.split(/[?#]/)[0] || raw
+    return appStore.hasMenuAccess(redirectPath) ? raw : fallback
   }
-  if (isSuper) return '/admin/monitor'
-  if (profile.isAdmin) return '/admin/users'
-  return '/bot/botview'
+  return fallback
 }
 
 async function handleLogin() {
@@ -107,7 +105,7 @@ async function handleLogin() {
   try {
     const profile = await appStore.login(account.value.trim(), password.value)
     ElMessage.success(`欢迎回来，${profile.displayName}`)
-    router.push(resolveSafeRedirect(profile))
+    router.push(resolveSafeRedirect())
   } catch (e) {
     ElMessage.error((e as Error).message || '登录失败')
   } finally {

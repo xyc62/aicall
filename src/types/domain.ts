@@ -21,6 +21,8 @@ export interface AuthUserProfile {
   isTenantAdmin?: boolean
   seatNumber: string
   modules: TopModuleKey[]
+  /** 已分配的菜单路径；null/undefined 表示未限制（沿用角色默认菜单） */
+  allowedMenus?: string[] | null
   lines: UserLineBrief[]
   token?: string
 }
@@ -57,6 +59,8 @@ export interface AdminUserItem {
   mobile: string
   pushEnabled: boolean
   pushLevels: string[]
+  /** 已分配的菜单路径；null 表示未限制（沿用角色默认菜单） */
+  allowedMenus?: string[] | null
   lines: { id: number; name: string }[]
   lastLoginAt: string | null
   createdAt: string | null

@@ -24,6 +24,9 @@ public class SysUser {
     private LocalDateTime lastLoginAt;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
+    // 默认策略（null 不参与 UPDATE SET）：避免并发的 updateById（如登录更新 lastLoginAt）把 allowed_menus 覆盖回 NULL。
+    // 需要真正置 NULL 时（重置/升级为超管）由 AdminUserController 用 LambdaUpdateWrapper 显式 set null。
+    private String allowedMenus;
 
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
@@ -55,4 +58,7 @@ public class SysUser {
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }
     public LocalDateTime getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(LocalDateTime updatedAt) { this.updatedAt = updatedAt; }
+    /** 可访问操作目录（JSON 数组字符串）；null 表示未限制。列名 allowed_menus */
+    public String getAllowedMenus() { return allowedMenus; }
+    public void setAllowedMenus(String allowedMenus) { this.allowedMenus = allowedMenus; }
 }

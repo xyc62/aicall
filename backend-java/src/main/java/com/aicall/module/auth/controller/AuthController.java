@@ -12,7 +12,9 @@ import com.aicall.module.admin.service.TenantService;
 import com.aicall.module.admin.service.UserQueryService;
 import com.aicall.security.AuthContext;
 import com.aicall.security.AuthUser;
+import com.aicall.security.MenuRegistry;
 import com.aicall.security.SessionTokenService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -50,6 +52,7 @@ public class AuthController {
     private final PasswordEncoder passwordEncoder;
     private final SessionTokenService tokenService;
     private final AuditLogService auditLogService;
+    private final ObjectMapper objectMapper;
     private final boolean cookieSecure;
 
     public AuthController(
@@ -60,6 +63,7 @@ public class AuthController {
             PasswordEncoder passwordEncoder,
             SessionTokenService tokenService,
             AuditLogService auditLogService,
+            ObjectMapper objectMapper,
             @Value("${aicall.security.cookie-secure:false}") boolean cookieSecure
     ) {
         this.userQueryService = userQueryService;
@@ -69,6 +73,7 @@ public class AuthController {
         this.passwordEncoder = passwordEncoder;
         this.tokenService = tokenService;
         this.auditLogService = auditLogService;
+        this.objectMapper = objectMapper;
         this.cookieSecure = cookieSecure;
     }
 
@@ -147,7 +152,8 @@ public class AuthController {
         // HttpOnly Cookie only — never leak session token in JSON body
         return R.ok(buildMePayload(new AuthUser(
                 user.getId(), user.getTenantId(), user.getUsername(),
-                user.getDisplayName(), user.getRole(), user.getSeatNumber())));
+                user.getDisplayName(), user.getRole(), user.getSeatNumber(),
+                MenuRegistry.parseAllowedMenus(user.getAllowedMenus(), objectMapper))));
     }
 
     @PostMapping("/auth/logout")
@@ -201,9 +207,7 @@ public class AuthController {
                 "mediaTransport", l.getMediaTransport()
         )).toList();
 
-        List<String> modules = u.isAdmin()
-                ? List.of("workbench", "crm", "admin")
-                : List.of("workbench", "crm");
+        List<String> modules = MenuRegistry.resolveModules(u);
 
         SysTenant tenant = tenantService.findByIdCached(u.tenantId());
         Map<String, Object> map = new LinkedHashMap<>();
@@ -218,6 +222,7 @@ public class AuthController {
         map.put("isTenantAdmin", u.isTenantAdmin());
         map.put("seatNumber", u.seatNumber());
         map.put("modules", modules);
+        map.put("allowedMenus", u.isSuperAdmin() ? null : u.allowedMenus());
         map.put("lines", lineList);
         return map;
     }

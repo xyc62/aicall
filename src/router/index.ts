@@ -13,7 +13,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/',
     component: () => import('@/layouts/AppLayout.vue'),
-    redirect: '/bot/botview',
+    redirect: () => useAppStore().firstAllowedRoute(),
     children: [
       { path: '/mymain/main', name: 'dashboard', component: () => import('@/views/DashboardView.vue'), meta: { title: '我的主页', module: 'workbench' } },
       { path: '/call/calling', name: 'calling', component: () => import('@/views/calling/CallingView.vue'), meta: { title: '正在呼叫', module: 'workbench' } },
@@ -46,7 +46,7 @@ const routes: RouteRecordRaw[] = [
       { path: '/admin/monitor', name: 'admin-monitor', component: () => import('@/views/admin/AdminMonitorView.vue'), meta: { title: '系统监控与审计', module: 'admin', requireSuperAdmin: true } }
     ]
   },
-  { path: '/:pathMatch(.*)*', redirect: '/bot/botview' }
+  { path: '/:pathMatch(.*)*', redirect: () => useAppStore().firstAllowedRoute() }
 ]
 
 const router = createRouter({
@@ -86,17 +86,23 @@ router.beforeEach(async to => {
   }
 
   if (to.path === '/login' && appStore.isAuthenticated) {
-    return '/bot/botview'
+    return appStore.firstAllowedRoute()
   }
 
   if (to.meta.requireSuperAdmin && !appStore.isSuperAdmin) {
     ElMessage.warning('需要平台超级管理员权限才能访问该页面')
-    return appStore.isAdmin ? { path: '/admin/users' } : { path: '/bot/botview' }
+    return appStore.firstAllowedRoute()
   }
 
   if (to.meta.requireAdmin && !appStore.isAdmin) {
     ElMessage.warning('需要管理员权限才能访问该页面')
-    return '/bot/botview'
+    return { path: appStore.firstAllowedRoute() }
+  }
+
+  if (!to.meta.public && !appStore.hasMenuAccess(to.path)) {
+    ElMessage.warning('当前账号无权访问该操作目录')
+    const fallback = appStore.firstAllowedRoute()
+    if (fallback !== to.path) return { path: fallback }
   }
 
   if (to.meta.module === 'crm') {

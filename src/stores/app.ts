@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { adminApi, authApi } from '@/api/admin'
 import { getOverrideTenantId, setOverrideTenantId } from '@/api/http'
+import { ALL_MENU_GROUPS, getDefaultMenuPaths } from '@/config/menus'
 import type { AdminTenantItem, AuthUserProfile, TopModuleKey } from '@/types/domain'
 
 const THEME_KEY = 'aicall_theme'
@@ -86,8 +87,9 @@ export const useAppStore = defineStore('app', () => {
     try {
       user.value = await authApi.me()
       syncTenantAfterAuth(user.value)
-      if (!user.value?.isAdmin && topModule.value === 'admin') {
-        topModule.value = 'workbench'
+      if (!allowedTopModules.value.includes(topModule.value) && allowedTopModules.value.length > 0) {
+        // 当前顶层目录已无任何可访问菜单（如管理员被收回全部 admin 目录）时，切到首个可访问目录
+        topModule.value = allowedTopModules.value[0]
       }
     } catch {
       clearAuth()
@@ -121,6 +123,34 @@ export const useAppStore = defineStore('app', () => {
     clearAuth()
   }
 
+  /** 当前用户是否有权访问指定菜单路径（角色上限 ∩ 已分配菜单） */
+  function hasMenuAccess(path: string): boolean {
+    if (!isAuthenticated.value) return false
+    if (isSuperAdmin.value) return true
+    const roleCeiling = new Set(getDefaultMenuPaths(user.value?.role))
+    if (!roleCeiling.has(path)) return false
+    const allowedMenus = user.value?.allowedMenus
+    if (allowedMenus == null) return true
+    return allowedMenus.includes(path)
+  }
+
+  const allowedTopModules = computed<TopModuleKey[]>(() =>
+    (['workbench', 'crm', 'admin'] as TopModuleKey[]).filter(mod =>
+      ALL_MENU_GROUPS.some(group => group.module === mod && group.items.some(item => hasMenuAccess(item.path)))
+    )
+  )
+
+  /** 指定模块（或全站）的第一条有权限路径 */
+  function firstAllowedRoute(mod?: TopModuleKey): string {
+    const groups = ALL_MENU_GROUPS.filter(group => !mod || group.module === mod)
+    if (!mod && hasMenuAccess('/bot/botview')) return '/bot/botview'
+    for (const group of groups) {
+      const hit = group.items.find(item => hasMenuAccess(item.path))
+      if (hit) return hit.path
+    }
+    return '/mymain/main'
+  }
+
   function syncViewport() {
     isMobile.value = window.innerWidth <= 767
     if (!isMobile.value) {
@@ -151,6 +181,9 @@ export const useAppStore = defineStore('app', () => {
     clearAuth,
     login,
     logout,
-    syncViewport
+    syncViewport,
+    hasMenuAccess,
+    allowedTopModules,
+    firstAllowedRoute
   }
 })
