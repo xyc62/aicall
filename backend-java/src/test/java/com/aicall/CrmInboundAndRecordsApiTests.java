@@ -1,5 +1,10 @@
 package com.aicall;
 
+import com.aicall.module.dial.entity.CallRecord;
+import com.aicall.module.dial.entity.CallTurn;
+import com.aicall.module.dial.mapper.CallRecordMapper;
+import com.aicall.module.dial.mapper.CallTurnMapper;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.Cookie;
@@ -273,7 +278,7 @@ class CrmInboundAndRecordsApiTests {
                     .andExpect(status().isOk())
                     .andReturn().getResponse().getContentAsString();
             assertThat(csv).contains("通话UUID");
-            assertThat(csv.split("\n", -1).length - 2).isLessThanOrEqualTo((int) byDay.path("total").asLong());
+            assertThat(countCsvDataRows(csv)).isLessThanOrEqualTo((int) byDay.path("total").asLong());
             assertThat(csv).doesNotContain("2099-");
         }
 
@@ -316,4 +321,85 @@ class CrmInboundAndRecordsApiTests {
         mockMvc.perform(get("/api/v1/calls/records/export").param("startTime", "abc").cookie(adminCookie))
                 .andExpect(status().isUnprocessableEntity());
     }
+
+    @Test
+    void callRecordsExportIncludesConversationTranscript() throws Exception {
+        Cookie adminCookie = loginAs("admin", "admin123456");
+        String callUuid = "t-csv-transcript-" + System.nanoTime();
+        CallRecord record = new CallRecord();
+        record.setTenantId(1L);
+        record.setOwnerUserId(1L);
+        record.setCallUuid(callUuid);
+        record.setDirection("outbound");
+        record.setPhone("1990000" + String.format("%04d", (int) (System.nanoTime() % 10000)));
+        record.setStatus("ended");
+        recordMapper.insert(record);
+        try {
+            insertTurn(callUuid, 1, "ai", "您好，请问是张先生吗？");
+            // Quotes doubled and newlines folded to a space by the CSV cell / transcript formatting
+            insertTurn(callUuid, 2, "customer", "是\"我\"，\n稍等一下");
+            insertTurn(callUuid, 3, "agent", "   ");
+            insertTurn(callUuid, 4, "agent", "您好，我是人工坐席\r\n现在为您服务");
+
+            String csv = mockMvc.perform(get("/api/v1/calls/records/export").param("q", callUuid).cookie(adminCookie))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString();
+
+            assertThat(csv).startsWith("\uFEFF通话UUID");
+            assertThat(csv).contains("发起时间,对话内容\n");
+            assertThat(countCsvDataRows(csv)).isEqualTo(1);
+
+            String transcript = "AI：您好，请问是张先生吗？\n客户：是\"\"我\"\"， 稍等一下\n人工坐席：您好，我是人工坐席 现在为您服务\"";
+            int at = csv.indexOf(transcript);
+            assertThat(at).isPositive();
+            // The transcript is the last column, so nothing from another call trails it on this row
+            assertThat(csv.substring(at + transcript.length())).startsWith("\n").doesNotContain("客户：");
+            assertThat(csv).doesNotContain("\r");
+        } finally {
+            turnMapper.delete(new LambdaQueryWrapper<CallTurn>().eq(CallTurn::getCallUuid, callUuid));
+            recordMapper.deleteById(record.getId());
+        }
+    }
+
+    private void insertTurn(String callUuid, int seq, String role, String text) {
+        CallTurn turn = new CallTurn();
+        turn.setCallUuid(callUuid);
+        turn.setTurnSeq(seq);
+        turn.setEpochNo(0);
+        turn.setRole(role);
+        turn.setTextContent(text);
+        turnMapper.insert(turn);
+    }
+
+    /** Data rows of an RFC 4180 CSV that starts with a header; newlines inside quoted cells do not start a row. */
+    private static int countCsvDataRows(String csv) {
+        int lines = 0;
+        boolean inQuotes = false;
+        boolean hasField = false;
+        for (int i = 0; i < csv.length(); i++) {
+            char c = csv.charAt(i);
+            if (inQuotes) {
+                if (c == '"') {
+                    if (i + 1 < csv.length() && csv.charAt(i + 1) == '"') i++;
+                    else inQuotes = false;
+                }
+            } else if (c == '"') {
+                inQuotes = true;
+                hasField = true;
+            } else if (c == '\n') {
+                if (hasField) lines++;
+                hasField = false;
+            } else if (c != '\r') {
+                hasField = true;
+            }
+        }
+        if (hasField) lines++; // unterminated last line
+        return Math.max(0, lines - 1);
+    }
+
+    @Autowired
+    private CallRecordMapper recordMapper;
+
+    @Autowired
+    private CallTurnMapper turnMapper;
 }

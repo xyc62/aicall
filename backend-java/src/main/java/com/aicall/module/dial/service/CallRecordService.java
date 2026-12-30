@@ -565,10 +565,11 @@ public class CallRecordService {
         List<CallRecord> rows = recordMapper.selectList(qw);
         Map<Long, String> scriptNames = loadScriptNames(user.tenantId());
         Map<Long, String> taskNames = loadTaskNames(user.tenantId());
+        Map<String, List<CallTurn>> turnsByCallUuid = loadTurnsByCallUuid(rows);
 
         StringBuilder sb = new StringBuilder();
         sb.append('\uFEFF'); // UTF-8 BOM for Excel Chinese display
-        sb.append("通话UUID,外部CallID,方向,号码,客户姓名,所属任务,关联话术,状态,结束原因,时长(秒),轮次,意向等级,有效客户,备注,发起时间\n");
+        sb.append("通话UUID,外部CallID,方向,号码,客户姓名,所属任务,关联话术,状态,结束原因,时长(秒),轮次,意向等级,有效客户,备注,发起时间,对话内容\n");
         for (CallRecord r : rows) {
             sb.append(csvCell(r.getCallUuid())).append(',')
                     .append(csvCell(r.getExternalCallId())).append(',')
@@ -585,9 +586,62 @@ public class CallRecordService {
                     .append(r.getMarkedValid() != null && r.getMarkedValid() == 1 ? "是" : "否").append(',')
                     .append(csvCell(r.getRemark())).append(',')
                     .append(csvCell(r.getCreatedAt() != null ? r.getCreatedAt().format(DT_FMT) : ""))
+                    .append(',')
+                    .append(csvCell(formatTranscriptForCsv(turnsByCallUuid.get(r.getCallUuid()))))
                     .append('\n');
         }
         return sb.toString();
+    }
+
+    private static final int TURN_BATCH_SIZE = 500;
+    private static final int TRANSCRIPT_MAX_CHARS = 30_000;
+
+    /** Turns of the given calls, grouped by callUuid, loaded in batches rather than one query per call. */
+    private Map<String, List<CallTurn>> loadTurnsByCallUuid(List<CallRecord> rows) {
+        List<String> uuids = rows.stream()
+                .map(CallRecord::getCallUuid)
+                .filter(u -> u != null && !u.isBlank())
+                .distinct()
+                .toList();
+        if (uuids.isEmpty()) return Map.of();
+        Map<String, List<CallTurn>> out = new HashMap<>();
+        for (int i = 0; i < uuids.size(); i += TURN_BATCH_SIZE) {
+            List<String> batch = uuids.subList(i, Math.min(i + TURN_BATCH_SIZE, uuids.size()));
+            turnMapper.selectList(new LambdaQueryWrapper<CallTurn>()
+                            .in(CallTurn::getCallUuid, batch)
+                            .orderByAsc(CallTurn::getCallUuid)
+                            .orderByAsc(CallTurn::getTurnSeq)
+                            .orderByAsc(CallTurn::getId))
+                    .forEach(t -> out.computeIfAbsent(t.getCallUuid(), k -> new ArrayList<>()).add(t));
+        }
+        return out;
+    }
+
+    /** One call's conversation as 「角色：内容」 lines joined by '\n', for a quoted CSV cell Excel shows as multi-line. */
+    static String formatTranscriptForCsv(List<CallTurn> turns) {
+        if (turns == null || turns.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (CallTurn t : turns) {
+            if (t.getTextContent() == null || t.getTextContent().isBlank()) continue;
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(transcriptRole(t.getRole())).append('：')
+                    .append(t.getTextContent().replaceAll("\\r\\n|\\r|\\n", " ").trim());
+        }
+        if (sb.length() > TRANSCRIPT_MAX_CHARS) {
+            sb.setLength(TRANSCRIPT_MAX_CHARS);
+            sb.append("\n...(对话过长已截断)");
+        }
+        return sb.toString();
+    }
+
+    private static String transcriptRole(String role) {
+        if (role == null) return "AI";
+        return switch (role) {
+            case "customer" -> "客户";
+            case "agent" -> "人工坐席";
+            case "system" -> "系统";
+            default -> "AI";
+        };
     }
 
     /**
